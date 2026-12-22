@@ -1,0 +1,991 @@
+import Cocoa
+import Network
+import ScreenCaptureKit
+import VideoToolbox
+import CoreMedia
+import CoreImage
+
+// RemoteMonitorServer
+// Runs on the Mac mini. Creates a virtual display, captures it, encodes it as H.264
+// and streams it over TCP to the client running on the iMac.
+// Keyboard and mouse stay attached to the Mac mini; the iMac only shows the picture.
+
+// MARK: - Logging
+
+func log(_ s: String) {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    let line = "\(f.string(from: Date())) \(s)\n"
+    FileHandle.standardError.write(line.data(using: .utf8)!)
+}
+
+// MARK: - Status shown in the menu bar
+
+struct Status {
+    var enabled = true
+    var streaming = false
+    var width = 0
+    var height = 0
+}
+
+// MARK: - Configuration (command-line arguments)
+
+// Usage: RemoteMonitorServer [--port N] [--size WxH] [--bitrate BPS]
+struct Config {
+    var port: UInt16 = kDefaultPort
+    var width = 1920
+    var height = 1080
+    var bitrate = 50_000_000
+
+    static func parse() -> Config {
+        var c = Config()
+        var it = CommandLine.arguments.dropFirst().makeIterator()
+        while let a = it.next() {
+            switch a {
+            case "--port":
+                if let v = it.next(), let p = UInt16(v) { c.port = p }
+            case "--size":
+                if let v = it.next() {
+                    let p = v.split(separator: "x").compactMap { Int($0) }
+                    if p.count == 2 { c.width = p[0]; c.height = p[1] }
+                }
+            case "--bitrate":
+                if let v = it.next(), let b = Int(v) { c.bitrate = b }
+            default:
+                break
+            }
+        }
+        return c
+    }
+}
+
+// MARK: - Virtual display
+
+final class VirtualScreen {
+    private var display: CGVirtualDisplay?
+    private(set) var width = 0
+    private(set) var height = 0
+
+    var displayID: CGDirectDisplayID { display?.displayID ?? 0 }
+
+    // Must be called on the main thread. Replaces any existing virtual display.
+    func create(width w: Int, height h: Int) -> Bool {
+        display = nil
+
+        let desc = CGVirtualDisplayDescriptor()
+        desc.queue = DispatchQueue.main
+        desc.name = "Remote Monitor"
+        desc.maxPixelsWide = UInt32(w)
+        desc.maxPixelsHigh = UInt32(h)
+        // Physical size for roughly 110 pixels per inch.
+        desc.sizeInMillimeters = CGSize(width: 25.4 * Double(w) / 110.0,
+                                        height: 25.4 * Double(h) / 110.0)
+        desc.productID = 0x4D4F
+        desc.vendorID = 0x5254
+        // A different serial per size keeps macOS from reusing cached modes.
+        desc.serialNum = UInt32(truncatingIfNeeded: w &* 7919 &+ h)
+
+        let d = CGVirtualDisplay(descriptor: desc)
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = 0
+        settings.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 60)]
+        guard d.apply(settings) else {
+            log("CGVirtualDisplay applySettings failed")
+            return false
+        }
+        display = d
+        width = w
+        height = h
+        log("virtual display \(w)x\(h) created, id \(d.displayID)")
+        return true
+    }
+}
+
+// Run a block on the main thread, waiting for it (safe if already on the main thread).
+func onMain<T>(_ body: () -> T) -> T {
+    if Thread.isMainThread { return body() }
+    return DispatchQueue.main.sync(execute: body)
+}
+
+// MARK: - Server
+
+final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
+    let q = DispatchQueue(label: "monitor.server")
+    let cfg: Config
+    let screen = VirtualScreen()
+
+    var listener: NWListener?
+    var conn: NWConnection?
+    var stream: SCStream?
+    var session: VTCompressionSession?
+    var lastBuffer: CVPixelBuffer?
+    var forceKey = false
+    var inflight = 0
+    var generation = 0
+
+    // Settings changeable from the menu bar (read and written on q).
+    var bitrate: Int
+    var fps: Int
+    var showCursor: Bool
+    var sleepAfter: Int                       // seconds without a server after which the iMac turns its screen off
+    var stillPicture: Bool                    // send a lossless PNG when the picture stops changing
+    var stillSentFor = 0.0
+    let ciContext = CIContext()
+    var fullRange: Bool                       // capture with levels 0-255 instead of 16-235
+    var refine: Bool                          // resend a still picture a few times so the encoder improves its quality
+    var refineStep = 0
+    var lastRefineAt = 0.0
+    var refineTimer: DispatchSourceTimer?
+    var pacing: Bool                          // send frames on a fixed clock instead of as they are captured
+    var pacingTimer: DispatchSourceTimer?
+    var frameIsNew = false
+    var enabled = true
+    var streaming = false
+    var clientW = 0
+    var clientH = 0
+    var onStatus: ((Status) -> Void)?
+
+    // Frame statistics, logged every 5 seconds while streaming (all on q).
+    var statCaptured = 0
+    var statSent = 0
+    var statSkipped = 0
+    var statBytes = 0
+    var statMaxInflight = 0
+    var statMaxCaptureGap = 0.0   // longest time between two captured frames (ms)
+    var statMaxEncode = 0.0       // longest time from submitting a frame to the encoder until it is done (ms)
+    var statMaxSend = 0.0         // longest time from handing a frame to the network until it is sent (ms)
+    var lastCaptureAt = 0.0
+    var statTimer: DispatchSourceTimer?
+
+    init(cfg: Config) {
+        self.cfg = cfg
+        let ud = UserDefaults.standard
+        let mbit = ud.integer(forKey: "bitrateMbit")
+        bitrate = mbit > 0 ? mbit * 1_000_000 : cfg.bitrate
+        let f = ud.integer(forKey: "fps")
+        fps = (f == 30 || f == 60) ? f : 60
+        showCursor = (ud.object(forKey: "showCursor") as? Bool) ?? true
+        pacing = ud.bool(forKey: "pacing")
+        refine = (ud.object(forKey: "refine") as? Bool) ?? true
+        fullRange = (ud.object(forKey: "fullRange") as? Bool) ?? true
+        stillPicture = ud.bool(forKey: "stillPicture")
+        let sa = ud.integer(forKey: "sleepAfter")
+        sleepAfter = sa >= 5 ? sa : 30
+        super.init()
+    }
+
+    // MARK: menu bar support (call on q)
+
+    func notify() {
+        let st = Status(enabled: enabled, streaming: streaming, width: clientW, height: clientH)
+        DispatchQueue.main.async { [weak self] in self?.onStatus?(st) }
+    }
+
+    func setEnabled(_ on: Bool) {
+        enabled = on
+        log(on ? "streaming enabled" : "streaming disabled")
+        if !on { dropClient() }
+        notify()
+    }
+
+    // Applies changed bitrate, frame rate or cursor setting to a running stream.
+    func restartPipeline() {
+        guard conn != nil, clientW > 0 else { return }
+        startPipeline(clientW, clientH)
+    }
+
+    // MARK: start
+
+    func start() {
+        // Keep a virtual screen alive from the start so the Mac always has a display.
+        let ud = UserDefaults.standard
+        var w = ud.integer(forKey: "width")
+        var h = ud.integer(forKey: "height")
+        if w < 640 || h < 480 { w = cfg.width; h = cfg.height }
+        _ = onMain { screen.create(width: w, height: h) }
+
+        startListener()
+        startStatTimer()
+        startRefineTimer()
+    }
+
+    // After 250 ms without changes, the whole screen is sent once as a lossless PNG (once per pause).
+    func sendStill(_ pb: CVPixelBuffer) {
+        let now = CFAbsoluteTimeGetCurrent() * 1000
+        guard now - lastCaptureAt >= 250, stillSentFor != lastCaptureAt, let c = conn else { return }
+        stillSentFor = lastCaptureAt
+        let snapshot = lastCaptureAt
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let image = CIImage(cvPixelBuffer: pb)
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let png = self.ciContext.pngRepresentation(of: image, format: .RGBA8, colorSpace: cs, options: [:]) else {
+                log("still picture: PNG encoding failed")
+                return
+            }
+            self.q.async {
+                // Drop it if the screen changed while the PNG was being made.
+                guard self.lastCaptureAt == snapshot, c === self.conn else { return }
+                log("still picture sent, \(png.count / 1024) KB")
+                c.send(content: makeMessage(.still, png), completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
+    // When the picture stops changing, the encoder keeps the quality of the last moving frame.
+    // After 150 ms of stillness the same frame is sent again (first as a keyframe) so it gets sharper.
+    func startRefineTimer() {
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 1, repeating: .milliseconds(100))
+        t.setEventHandler { [weak self] in
+            guard let self = self, self.streaming, self.session != nil,
+                  let pb = self.lastBuffer, self.lastCaptureAt > 0 else { return }
+            if self.stillPicture { self.sendStill(pb); return }
+            guard self.refine else { return }
+            let now = CFAbsoluteTimeGetCurrent() * 1000
+            guard now - self.lastCaptureAt >= 150, self.refineStep < 4, now - self.lastRefineAt >= 100 else { return }
+            self.refineStep += 1
+            self.lastRefineAt = now
+            if self.refineStep == 1 { self.forceKey = true }
+            self.encode(pb)
+        }
+        t.resume()
+        refineTimer = t
+    }
+
+    func startStatTimer() {
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 5, repeating: 5)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            if self.streaming {
+                let secs = 5.0
+                log(String(format: "stats: captured %.1f/s, sent %.1f/s, skipped %.1f/s, %.1f Mbit/s, max inflight %d, longest capture gap %.0f ms, slowest encode %.0f ms, slowest send %.0f ms",
+                           Double(self.statCaptured) / secs, Double(self.statSent) / secs,
+                           Double(self.statSkipped) / secs, Double(self.statBytes) * 8 / secs / 1e6,
+                           self.statMaxInflight, self.statMaxCaptureGap, self.statMaxEncode, self.statMaxSend))
+            }
+            self.statCaptured = 0
+            self.statSent = 0
+            self.statSkipped = 0
+            self.statBytes = 0
+            self.statMaxInflight = 0
+            self.statMaxCaptureGap = 0
+            self.statMaxEncode = 0
+            self.statMaxSend = 0
+        }
+        t.resume()
+        statTimer = t
+    }
+
+    // TCP port: the value saved from the menu, otherwise the command-line value or the default.
+    var listenPort: UInt16 {
+        let p = UserDefaults.standard.integer(forKey: "port")
+        return (p >= 1024 && p <= 65535) ? UInt16(p) : cfg.port
+    }
+
+    func restartListener() {
+        listener?.cancel()
+        listener = nil
+        q.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.startListener() }
+    }
+
+    // Tells the iMac after how many seconds without a server it turns its screen off.
+    func sendConfig() {
+        guard let c = conn else { return }
+        var d = Data()
+        d.appendU32(UInt32(sleepAfter))
+        c.send(content: makeMessage(.config, d), completion: .contentProcessed { _ in })
+    }
+
+    func startListener() {
+        do {
+            let params = NWParameters.tcp
+            if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+                tcp.noDelay = true
+            }
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: listenPort)!)
+            l.service = NWListener.Service(name: "iMacMonitor", type: kServiceType)
+            l.newConnectionHandler = { [weak self] c in
+                self?.q.async { self?.accept(c) }
+            }
+            l.stateUpdateHandler = { state in log("listener: \(state)") }
+            l.start(queue: q)
+            listener = l
+        } catch {
+            log("listener failed: \(error)")
+        }
+    }
+
+    // MARK: connection handling (all on q)
+
+    func accept(_ c: NWConnection) {
+        guard enabled else {
+            log("client refused, streaming disabled")
+            c.cancel()
+            return
+        }
+        log("client connecting")
+        dropClient()
+        conn = c
+        c.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.q.async { if c === self.conn { self.dropClient() } }
+            default:
+                break
+            }
+        }
+        c.start(queue: q)
+        readMessage(c)
+    }
+
+    func dropClient() {
+        if let c = conn {
+            conn = nil
+            c.cancel()
+            log("client dropped")
+        }
+        stopPipeline()
+        streaming = false
+        clientW = 0
+        clientH = 0
+        notify()
+    }
+
+    func readMessage(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 5, maximumLength: 5) { [weak self] data, _, _, error in
+            guard let self = self, c === self.conn else { return }
+            guard let data = data, data.count == 5, error == nil else { self.dropClient(); return }
+            let type = data[data.startIndex]
+            let len = Int(data.u32(at: 1))
+            guard len < 1_000_000 else { self.dropClient(); return }
+            if len == 0 {
+                self.handle(type, Data())
+                self.readMessage(c)
+                return
+            }
+            c.receive(minimumIncompleteLength: len, maximumLength: len) { payload, _, _, err in
+                guard c === self.conn else { return }
+                guard let payload = payload, payload.count == len, err == nil else { self.dropClient(); return }
+                self.handle(type, payload)
+                self.readMessage(c)
+            }
+        }
+    }
+
+    func handle(_ type: UInt8, _ payload: Data) {
+        switch MsgType(rawValue: type) {
+        case .hello:
+            guard payload.count >= 8 else { return }
+            let w = Int(payload.u32(at: 0)) & ~1
+            let h = Int(payload.u32(at: 4)) & ~1
+            guard w >= 640, h >= 480, w <= 7680, h <= 4320 else { dropClient(); return }
+            log("hello \(w)x\(h)")
+            sendConfig()
+            clientW = w
+            clientH = h
+            startPipeline(w, h)
+        case .requestKey:
+            forceKey = true
+            if let pb = lastBuffer { encode(pb) }
+        case .stats:
+            guard payload.count >= 32 else { return }
+            func v(_ i: Int) -> Double { Double(payload.u32(at: i * 4)) }
+            log(String(format: "client stats: received %.1f/s, longest gap %.0f ms, process CPU %.0f%%, system CPU %.0f%%, handling %.1f ms/frame, keyframe requests %.0f, load %.2f, slowest frame handling %.1f ms",
+                       v(0) / 5.0, v(1), v(2) / 10.0, v(4) / 10.0, v(3) / 100.0, v(5), v(6) / 100.0, v(7) / 10.0))
+        default:
+            break
+        }
+    }
+
+    // MARK: capture + encode pipeline
+
+    func startPipeline(_ w: Int, _ h: Int) {
+        stopPipeline()
+        generation += 1
+        let gen = generation
+
+        if screen.width != w || screen.height != h {
+            let ok = onMain { screen.create(width: w, height: h) }
+            guard ok else { dropClient(); return }
+            UserDefaults.standard.set(w, forKey: "width")
+            UserDefaults.standard.set(h, forKey: "height")
+        }
+        beginCapture(w, h, gen, attempt: 0)
+    }
+
+    // The new virtual display needs a moment before ScreenCaptureKit lists it.
+    func beginCapture(_ w: Int, _ h: Int, _ gen: Int, attempt: Int) {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
+            guard let self = self else { return }
+            self.q.async {
+                guard gen == self.generation, self.conn != nil else { return }
+                let id = self.screen.displayID
+                guard let content = content, let disp = content.displays.first(where: { $0.displayID == id }) else {
+                    if attempt < 25 {
+                        self.q.asyncAfter(deadline: .now() + 0.4) { self.beginCapture(w, h, gen, attempt: attempt + 1) }
+                    } else {
+                        log("virtual display not visible to ScreenCaptureKit (\(String(describing: error)))")
+                        self.dropClient()
+                    }
+                    return
+                }
+                self.startStream(disp, w, h, gen)
+            }
+        }
+    }
+
+    func startStream(_ disp: SCDisplay, _ w: Int, _ h: Int, _ gen: Int) {
+        guard createEncoder(w, h) else { log("encoder creation failed"); dropClient(); return }
+
+        let filter = SCContentFilter(display: disp, excludingWindows: [])
+        let sc = SCStreamConfiguration()
+        sc.width = w
+        sc.height = h
+        sc.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        sc.pixelFormat = stillPicture ? kCVPixelFormatType_32BGRA : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        sc.queueDepth = 3
+        sc.showsCursor = showCursor
+        sc.colorSpaceName = CGColorSpace.sRGB
+        sc.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+
+        let s = SCStream(filter: filter, configuration: sc, delegate: self)
+        do {
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
+        } catch {
+            log("addStreamOutput failed: \(error)")
+            dropClient()
+            return
+        }
+        stream = s
+        forceKey = true
+        startPacing()
+        s.startCapture { [weak self] err in
+            if let err = err {
+                log("startCapture failed: \(err)")
+                self?.q.async { if gen == self?.generation { self?.dropClient() } }
+            } else {
+                log("capture started")
+                self?.q.async {
+                    guard gen == self?.generation else { return }
+                    self?.streaming = true
+                    self?.notify()
+                }
+            }
+        }
+    }
+
+    // Even frame pacing: every 1/fps seconds the newest captured frame (if there is a new one) is encoded and sent.
+    func startPacing() {
+        pacingTimer?.cancel()
+        pacingTimer = nil
+        frameIsNew = false
+        guard pacing else { return }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / max(1, fps)), leeway: .microseconds(500))
+        t.setEventHandler { [weak self] in
+            guard let self = self, self.frameIsNew, let pb = self.lastBuffer else { return }
+            self.frameIsNew = false
+            self.encode(pb)
+        }
+        t.resume()
+        pacingTimer = t
+    }
+
+    func stopPipeline() {
+        pacingTimer?.cancel()
+        pacingTimer = nil
+        frameIsNew = false
+        generation += 1
+        if let s = stream {
+            stream = nil
+            s.stopCapture { _ in }
+        }
+        if let sess = session {
+            session = nil
+            VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(sess)
+        }
+        lastBuffer = nil
+        inflight = 0
+        lastCaptureAt = 0
+    }
+
+    func createEncoder(_ w: Int, _ h: Int) -> Bool {
+        var s: VTCompressionSession?
+        let spec: [String: Any] = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true]
+        var st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
+                                            codecType: kCMVideoCodecType_H264,
+                                            encoderSpecification: spec as CFDictionary,
+                                            imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                            outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        if st != noErr || s == nil {
+            // Retry without the low-latency rate control option.
+            st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
+                                            codecType: kCMVideoCodecType_H264,
+                                            encoderSpecification: nil,
+                                            imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                            outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        }
+        guard st == noErr, let sess = s else { return false }
+
+        func set(_ key: CFString, _ value: CFTypeRef) {
+            VTSessionSetProperty(sess, key: key, value: value)
+        }
+        set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+        set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+        set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 300))
+        set(kVTCompressionPropertyKey_Quality, NSNumber(value: 0.9))
+        // Declare the colors of the picture (BT.709) so the decoder does not have to guess.
+        set(kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        set(kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2)
+        set(kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
+        VTCompressionSessionPrepareToEncodeFrames(sess)
+        session = sess
+        return true
+    }
+
+    // MARK: SCStreamOutput / SCStreamDelegate
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid else { return }
+        // Only frames with status "complete" carry new pixels.
+        guard let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let info = arr.first,
+              let raw = info[.status] as? Int,
+              SCFrameStatus(rawValue: raw) == .complete else { return }
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastBuffer = pb
+        statCaptured += 1
+        let nowMs = CFAbsoluteTimeGetCurrent() * 1000
+        if lastCaptureAt > 0 { statMaxCaptureGap = max(statMaxCaptureGap, nowMs - lastCaptureAt) }
+        lastCaptureAt = nowMs
+        refineStep = 0
+        if pacing {
+            frameIsNew = true      // the pacing timer encodes the newest frame
+        } else {
+            encode(pb)
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        log("stream stopped: \(error)")
+        q.async { [weak self] in self?.dropClient() }
+    }
+
+    // MARK: encoding
+
+    func encode(_ pb: CVPixelBuffer) {
+        guard let sess = session, conn != nil else { return }
+        // The link or the client is behind: skip this frame before encoding so references stay valid.
+        if inflight >= 3 && !forceKey { statSkipped += 1; return }
+
+        var props: CFDictionary? = nil
+        if forceKey {
+            props = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
+            forceKey = false
+        }
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        let gen = generation
+        let submittedAt = CFAbsoluteTimeGetCurrent() * 1000
+        inflight += 1
+        statMaxInflight = max(statMaxInflight, inflight)
+        let st = VTCompressionSessionEncodeFrame(sess, imageBuffer: pb, presentationTimeStamp: pts,
+                                                 duration: .invalid, frameProperties: props,
+                                                 infoFlagsOut: nil) { [weak self] status, _, sbuf in
+            guard let self = self else { return }
+            let doneAt = CFAbsoluteTimeGetCurrent() * 1000
+            self.q.async {
+                self.statMaxEncode = max(self.statMaxEncode, doneAt - submittedAt)
+                self.handleEncoded(status, sbuf, gen)
+            }
+        }
+        if st != noErr {
+            inflight = max(0, inflight - 1)
+            log("encode failed: \(st)")
+        }
+    }
+
+    func handleEncoded(_ status: OSStatus, _ sbuf: CMSampleBuffer?, _ gen: Int) {
+        guard status == noErr, let sb = sbuf, gen == generation, let c = conn else {
+            inflight = max(0, inflight - 1)
+            return
+        }
+
+        // A frame is a keyframe unless it is flagged as "not sync".
+        var isKey = true
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+           let a = arr.first, let notSync = a[kCMSampleAttachmentKey_NotSync] as? Bool, notSync {
+            isKey = false
+        }
+
+        // Keyframes are preceded by the SPS/PPS parameter sets.
+        if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsLen = 0
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsLen = 0
+            let r1 = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr,
+                                                                       parameterSetSizeOut: &spsLen, parameterSetCountOut: nil,
+                                                                       nalUnitHeaderLengthOut: nil)
+            let r2 = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr,
+                                                                       parameterSetSizeOut: &ppsLen, parameterSetCountOut: nil,
+                                                                       nalUnitHeaderLengthOut: nil)
+            if r1 == noErr, r2 == noErr, let sp = spsPtr, let pp = ppsPtr {
+                var pd = Data()
+                pd.appendU32(UInt32(spsLen))
+                pd.append(UnsafeBufferPointer(start: sp, count: spsLen))
+                pd.appendU32(UInt32(ppsLen))
+                pd.append(UnsafeBufferPointer(start: pp, count: ppsLen))
+                c.send(content: makeMessage(.params, pd), completion: .contentProcessed { _ in })
+            }
+        }
+
+        guard let bb = CMSampleBufferGetDataBuffer(sb) else {
+            inflight = max(0, inflight - 1)
+            return
+        }
+        var total = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: &total, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+              let p = ptr else {
+            inflight = max(0, inflight - 1)
+            return
+        }
+        var payload = Data(capacity: total + 1)
+        payload.append(isKey ? 1 : 0)
+        payload.append(UnsafeBufferPointer(start: UnsafeRawPointer(p).assumingMemoryBound(to: UInt8.self), count: total))
+
+        statSent += 1
+        statBytes += total
+        let sentAt = CFAbsoluteTimeGetCurrent() * 1000
+        c.send(content: makeMessage(.frame, payload), completion: .contentProcessed { [weak self] _ in
+            let doneAt = CFAbsoluteTimeGetCurrent() * 1000
+            self?.q.async {
+                self?.statMaxSend = max(self?.statMaxSend ?? 0, doneAt - sentAt)
+                self?.inflight = max(0, (self?.inflight ?? 1) - 1)
+            }
+        })
+    }
+}
+
+// MARK: - Menu bar
+
+final class MenuController: NSObject, NSMenuDelegate {
+    let server: Server
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let menu = NSMenu()
+    let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let enableItem = NSMenuItem()
+    let cursorItem = NSMenuItem()
+    let pacingItem = NSMenuItem()
+    let refineItem = NSMenuItem()
+    let rangeItem = NSMenuItem()
+    let stillItem = NSMenuItem()
+    let loginItem = NSMenuItem()
+    let portItem = NSMenuItem()
+    let sleepItem = NSMenuItem()
+    let agentPlist = NSHomeDirectory() + "/Library/LaunchAgents/local.remotemonitor.server.plist"
+    let bitrateMenu = NSMenu()
+    let fpsMenu = NSMenu()
+    let bitrates = [10, 20, 35, 50, 80]
+    let rates = [30, 60]
+
+    // State shown in the menu (main thread only).
+    var status = Status()
+    var enabled = true
+    var bitrateMbit: Int
+    var fps: Int
+    var showCursor: Bool
+    var pacing: Bool
+    var refine: Bool
+    var fullRange: Bool
+    var stillPicture: Bool
+
+    init(server: Server) {
+        self.server = server
+        bitrateMbit = server.bitrate / 1_000_000
+        fps = server.fps
+        showCursor = server.showCursor
+        pacing = server.pacing
+        refine = server.refine
+        fullRange = server.fullRange
+        stillPicture = server.stillPicture
+        super.init()
+
+        statusLine.isEnabled = false
+        enableItem.title = "Streaming enabled"
+        enableItem.action = #selector(toggleEnabled)
+        enableItem.target = self
+        cursorItem.title = "Show mouse cursor"
+        cursorItem.action = #selector(toggleCursor)
+        cursorItem.target = self
+        pacingItem.title = "Even frame pacing (experimental)"
+        pacingItem.action = #selector(togglePacing)
+        pacingItem.target = self
+        refineItem.title = "Sharpen still picture"
+        refineItem.action = #selector(toggleRefine)
+        refineItem.target = self
+        rangeItem.title = "Full color range (experimental)"
+        rangeItem.action = #selector(toggleRange)
+        rangeItem.target = self
+        stillItem.title = "Lossless still picture (experimental)"
+        stillItem.action = #selector(toggleStill)
+        stillItem.target = self
+        loginItem.title = "Start at login"
+        loginItem.action = #selector(toggleLogin)
+        loginItem.target = self
+        portItem.title = "Port..."
+        portItem.action = #selector(askPort)
+        portItem.target = self
+        sleepItem.title = "iMac screen off after..."
+        sleepItem.action = #selector(askSleep)
+        sleepItem.target = self
+
+        for b in bitrates {
+            let mi = NSMenuItem(title: "\(b) Mbit/s", action: #selector(pickBitrate(_:)), keyEquivalent: "")
+            mi.tag = b
+            mi.target = self
+            bitrateMenu.addItem(mi)
+        }
+        for r in rates {
+            let mi = NSMenuItem(title: "\(r) fps", action: #selector(pickFps(_:)), keyEquivalent: "")
+            mi.tag = r
+            mi.target = self
+            fpsMenu.addItem(mi)
+        }
+        let bitrateItem = NSMenuItem(title: "Video quality (bitrate)", action: nil, keyEquivalent: "")
+        bitrateItem.submenu = bitrateMenu
+        let fpsItem = NSMenuItem(title: "Frame rate", action: nil, keyEquivalent: "")
+        fpsItem.submenu = fpsMenu
+
+        let restartItem = NSMenuItem(title: "Restart stream", action: #selector(restartStream), keyEquivalent: "")
+        restartItem.target = self
+        let logItem = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: "")
+        logItem.target = self
+        let quitItem = NSMenuItem(title: "Quit Remote Monitor Server", action: #selector(quit), keyEquivalent: "")
+        quitItem.target = self
+
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
+        menu.addItem(enableItem)
+        menu.addItem(bitrateItem)
+        menu.addItem(fpsItem)
+        menu.addItem(cursorItem)
+        menu.addItem(pacingItem)
+        menu.addItem(refineItem)
+        menu.addItem(rangeItem)
+        menu.addItem(stillItem)
+        menu.addItem(.separator())
+        menu.addItem(loginItem)
+        menu.addItem(portItem)
+        menu.addItem(sleepItem)
+        menu.addItem(.separator())
+        menu.addItem(restartItem)
+        menu.addItem(logItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+        menu.delegate = self
+        item.menu = menu
+
+        if let b = item.button {
+            if let img = NSImage(systemSymbolName: "display", accessibilityDescription: "Remote Monitor") {
+                img.isTemplate = true
+                b.image = img
+            } else {
+                b.title = "RM"
+            }
+        }
+        refresh()
+    }
+
+    func update(_ st: Status) {
+        status = st
+        refresh()
+    }
+
+    func refresh() {
+        if !status.enabled {
+            statusLine.title = "Streaming disabled"
+        } else if status.streaming {
+            statusLine.title = "iMac connected (\(status.width)x\(status.height))"
+        } else {
+            statusLine.title = "Waiting for iMac..."
+        }
+        enableItem.state = enabled ? .on : .off
+        cursorItem.state = showCursor ? .on : .off
+        pacingItem.state = pacing ? .on : .off
+        refineItem.state = refine ? .on : .off
+        rangeItem.state = fullRange ? .on : .off
+        stillItem.state = stillPicture ? .on : .off
+        loginItem.state = FileManager.default.fileExists(atPath: agentPlist) ? .on : .off
+        for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
+        for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
+        // The icon is dimmed while the iMac is not receiving the picture.
+        item.button?.appearsDisabled = !(status.enabled && status.streaming)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { refresh() }
+
+    @objc func toggleEnabled() {
+        enabled.toggle()
+        let on = enabled
+        server.q.async { self.server.setEnabled(on) }
+        refresh()
+    }
+
+    @objc func pickBitrate(_ sender: NSMenuItem) {
+        bitrateMbit = sender.tag
+        UserDefaults.standard.set(bitrateMbit, forKey: "bitrateMbit")
+        let v = bitrateMbit * 1_000_000
+        server.q.async { self.server.bitrate = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    @objc func pickFps(_ sender: NSMenuItem) {
+        fps = sender.tag
+        UserDefaults.standard.set(fps, forKey: "fps")
+        let v = fps
+        server.q.async { self.server.fps = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    @objc func toggleCursor() {
+        showCursor.toggle()
+        UserDefaults.standard.set(showCursor, forKey: "showCursor")
+        let v = showCursor
+        server.q.async { self.server.showCursor = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    // "Start at login" is a LaunchAgent that starts this app and restarts it after a crash (not after Quit).
+    @objc func toggleLogin() {
+        if FileManager.default.fileExists(atPath: agentPlist) {
+            try? FileManager.default.removeItem(atPath: agentPlist)
+        } else {
+            let log = NSHomeDirectory() + "/Library/Logs/RemoteMonitorServer.log"
+            let plist: [String: Any] = [
+                "Label": "local.remotemonitor.server",
+                "ProgramArguments": [Bundle.main.executablePath ?? ""],
+                "RunAtLoad": true,
+                "KeepAlive": ["SuccessfulExit": false],
+                "ProcessType": "Interactive",
+                "StandardOutPath": log,
+                "StandardErrorPath": log
+            ]
+            try? FileManager.default.createDirectory(atPath: (agentPlist as NSString).deletingLastPathComponent,
+                                                     withIntermediateDirectories: true)
+            _ = (plist as NSDictionary).write(toFile: agentPlist, atomically: true)
+        }
+        refresh()
+    }
+
+    // Small dialog with a number field.
+    func askNumber(_ title: String, _ info: String, _ current: Int) -> Int? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        field.stringValue = String(current)
+        alert.accessoryView = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return Int(field.stringValue.trimmingCharacters(in: .whitespaces))
+    }
+
+    @objc func askPort() {
+        let current = Int(server.listenPort)
+        guard let v = askNumber("TCP port", "Port the iMac connects to (1024-65535, default 54321). The iMac finds it automatically.", current),
+              v >= 1024, v <= 65535 else { return }
+        UserDefaults.standard.set(v, forKey: "port")
+        server.q.async { self.server.restartListener() }
+    }
+
+    @objc func askSleep() {
+        let current = UserDefaults.standard.integer(forKey: "sleepAfter")
+        guard let v = askNumber("iMac screen off after (seconds)", "When this Mac is off or the stream is disabled, the iMac turns its screen off after this time (5-3600).",
+                                current >= 5 ? current : 30),
+              v >= 5, v <= 3600 else { return }
+        UserDefaults.standard.set(v, forKey: "sleepAfter")
+        server.q.async { self.server.sleepAfter = v; self.server.sendConfig() }
+    }
+
+    @objc func toggleStill() {
+        stillPicture.toggle()
+        UserDefaults.standard.set(stillPicture, forKey: "stillPicture")
+        let v = stillPicture
+        server.q.async { self.server.stillPicture = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    @objc func toggleRange() {
+        fullRange.toggle()
+        UserDefaults.standard.set(fullRange, forKey: "fullRange")
+        let v = fullRange
+        server.q.async { self.server.fullRange = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    @objc func toggleRefine() {
+        refine.toggle()
+        UserDefaults.standard.set(refine, forKey: "refine")
+        let v = refine
+        server.q.async { self.server.refine = v }
+        refresh()
+    }
+
+    @objc func togglePacing() {
+        pacing.toggle()
+        UserDefaults.standard.set(pacing, forKey: "pacing")
+        let v = pacing
+        server.q.async { self.server.pacing = v; self.server.restartPipeline() }
+        refresh()
+    }
+
+    // The iMac client reconnects by itself within a few seconds.
+    @objc func restartStream() {
+        server.q.async { self.server.dropClient() }
+    }
+
+    @objc func openLog() {
+        let path = NSHomeDirectory() + "/Library/Logs/RemoteMonitorServer.log"
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    @objc func quit() {
+        NSApp.terminate(nil)
+    }
+}
+
+// MARK: - main
+
+let config = Config.parse()
+log("RemoteMonitorServer starting, port \(config.port)")
+
+// Ask for the Screen Recording permission if it has not been granted yet.
+if !CGPreflightScreenCaptureAccess() {
+    log("screen recording permission missing, requesting")
+    _ = CGRequestScreenCaptureAccess()
+}
+
+// Keep the process out of App Nap so frames are never delayed.
+let activity = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+    reason: "Streaming the virtual display")
+_ = activity
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let server = Server(cfg: config)
+let menuController = MenuController(server: server)
+server.onStatus = { st in menuController.update(st) }
+server.start()
+app.run()
