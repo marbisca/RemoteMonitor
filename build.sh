@@ -32,8 +32,8 @@ make_bundle() {
   <key>CFBundleIdentifier</key><string>$id</string>
   <key>CFBundleExecutable</key><string>$name</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
   <key>LSMinimumSystemVersion</key><string>$minos</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Streams the screen to the iMac over the local network.</string>
@@ -54,14 +54,18 @@ codesign --force --sign "$SIGN_ID" "$OUT/RemoteMonitorServer.app"
 echo "== Client (x86_64, macOS 10.13, for the iMac) =="
 make_bundle "RemoteMonitorClient" "local.remotemonitor.client" "10.13"
 clang -O2 -fobjc-arc -fno-autolink -fno-modules -Wl,-dead_strip_dylibs -target x86_64-apple-macos10.13 \
-  -framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework IOKit \
+  -framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework IOKit -framework VideoToolbox -framework CoreVideo -framework SystemConfiguration \
   Client/main.m \
   -o "$OUT/RemoteMonitorClient.app/Contents/MacOS/RemoteMonitorClient"
-# The new SDK binds CoreMedia symbols to a Swift overlay that macOS 10.13 does not have:
-# point that dependency to the real CoreMedia framework.
-install_name_tool -change @rpath/libswiftCoreMedia.dylib \
-  /System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia \
-  "$OUT/RemoteMonitorClient.app/Contents/MacOS/RemoteMonitorClient" 2>/dev/null || true
+# The new SDK binds some framework symbols to Swift overlay libraries (@rpath/libswiftX.dylib)
+# that macOS 10.13 does not have: point each of them to the real system framework X.
+CLIENT_BIN="$OUT/RemoteMonitorClient.app/Contents/MacOS/RemoteMonitorClient"
+for LIB in $(otool -L "$CLIENT_BIN" | awk '/@rpath\/libswift/ {print $1}'); do
+  NAME="$(basename "$LIB" .dylib)"
+  NAME="${NAME#libswift}"
+  echo "relinking $LIB -> $NAME.framework"
+  install_name_tool -change "$LIB" "/System/Library/Frameworks/$NAME.framework/Versions/A/$NAME" "$CLIENT_BIN"
+done
 codesign --force --sign - "$OUT/RemoteMonitorClient.app"
 
 echo

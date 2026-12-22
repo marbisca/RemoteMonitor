@@ -20,7 +20,7 @@ Both computers need an Ethernet port, or an adapter, and one Ethernet cable betw
 
 ## Connecting the two computers with a cable
 
-The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects to TCP port 54321, so any addresses on the same link work. Fixed addresses make the link ready at every power-on, without waiting for automatic addressing.
+The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects to TCP port 54321, so any addresses on the same link work. When the server is reachable both by cable and by Wi-Fi, the client uses the cable; with no cable it uses Wi-Fi, where motion is less smooth. Fixed addresses make the link ready at every power-on, without waiting for automatic addressing.
 
 1. Connect one Ethernet cable directly between the two computers. No router or switch is needed. Keep Wi-Fi on if the computers need internet access.
 2. On the Mac (server):
@@ -134,7 +134,13 @@ TCP, one message = 1 byte type + 4 bytes big-endian length + payload.
 | still | 6 | server → client | PNG |
 | config | 7 | server → client | u32 seconds before the iMac screen turns off |
 
+## Security
+
+The stream is not encrypted and the server accepts any client that can reach its TCP port, on every active network. Use it on networks you trust, or connect the two computers only with the cable.
+
 ## Troubleshooting
+
+- **Motion is jerky**: check which network carries the stream with `netstat -an | grep 54321` on the Mac. The `ESTABLISHED` line must show the cable addresses (`10.0.0.x`). If it shows the Wi-Fi addresses, check the cable, then quit and reopen the client.
 
 - **iMac stays black**: check the menu status line, the cable, the addresses (`ping`), and that both apps are running. The log is in `~/Library/Logs/RemoteMonitorServer.log`.
 - **Log shows error -3801 (TCC denied)**: the Screen Recording permission is missing; grant it and restart the server.

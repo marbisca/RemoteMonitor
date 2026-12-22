@@ -10,14 +10,19 @@
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #include <mach/mach.h>
+#include <pthread.h>
 
 // Wire protocol (same as the server): 1 byte type, 4 bytes big-endian length, payload.
 enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgStill = 6, MsgConfig = 7 };
@@ -55,6 +60,36 @@ static void writeBE32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)v;
+}
+
+// MARK: - Network path
+
+// YES when this address is on the subnet of an active local interface that is not Wi-Fi (the cable).
+static BOOL isReachedByCable(struct in_addr dest) {
+    NSMutableSet *wifi = [NSMutableSet set];
+    CFArrayRef all = SCNetworkInterfaceCopyAll();
+    if (all) {
+        for (CFIndex i = 0; i < CFArrayGetCount(all); i++) {
+            SCNetworkInterfaceRef itf = (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(all, i);
+            CFStringRef type = SCNetworkInterfaceGetInterfaceType(itf);
+            CFStringRef name = SCNetworkInterfaceGetBSDName(itf);
+            if (type && name && CFEqual(type, CFSTR("IEEE80211"))) [wifi addObject:(__bridge NSString *)name];
+        }
+        CFRelease(all);
+    }
+    BOOL found = NO;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return NO;
+    for (struct ifaddrs *a = list; a && !found; a = a->ifa_next) {
+        if (!a->ifa_addr || !a->ifa_netmask || a->ifa_addr->sa_family != AF_INET) continue;
+        if (!(a->ifa_flags & IFF_RUNNING) || (a->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) continue;
+        if ([wifi containsObject:@(a->ifa_name)]) continue;
+        uint32_t local = ((struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr;
+        uint32_t mask = ((struct sockaddr_in *)a->ifa_netmask)->sin_addr.s_addr;
+        found = (local & mask) == (dest.s_addr & mask);
+    }
+    freeifaddrs(list);
+    return found;
 }
 
 // MARK: - Measurements
@@ -132,6 +167,7 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (nonatomic) uint16_t fixedPort;
 @property (nonatomic, strong) NSNetServiceBrowser *browser;
 @property (nonatomic, strong) NSNetService *resolving;
+@property (nonatomic, strong) NSData *fallbackAddr;     // server address not on the cable (main thread only)
 @property (nonatomic) BOOL busy;                      // a connection thread is running (main thread only)
 @property (nonatomic, strong) id activity;            // keeps the iMac awake while connected
 @property (nonatomic, strong) id standbyActivity;     // keeps the iMac itself awake (screen may sleep)
@@ -144,7 +180,56 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (nonatomic, strong) NSData *lastSPS;
 @property (nonatomic, strong) NSData *lastPPS;
 @property (nonatomic) BOOL needKey;
+@property (nonatomic) VTDecompressionSessionRef session;   // H.264 decoder
 @end
+
+// Decoder output measurements, written by the decoder callback and read by the stats code.
+typedef struct { double lastOut, maxGap, maxLatency; uint32_t frames; } DecStats;
+static DecStats gDec;
+static int gDecHW = 0;   // 0 unknown, 1 software decoder, 2 hardware decoder
+static pthread_mutex_t gDecLock = PTHREAD_MUTEX_INITIALIZER;
+
+// Called by VideoToolbox for every decoded picture: shows it at once.
+static void decodeOutput(void *refCon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags,
+                         CVImageBufferRef image, CMTime pts, CMTime duration) {
+    if (status != noErr || !image) return;
+    double now = CFAbsoluteTimeGetCurrent() * 1000.0;
+    double submitted = 0;
+    uintptr_t raw = (uintptr_t)sourceFrameRefCon;
+    memcpy(&submitted, &raw, sizeof(submitted));
+    pthread_mutex_lock(&gDecLock);
+    if (gDec.lastOut > 0 && now - gDec.lastOut > gDec.maxGap) gDec.maxGap = now - gDec.lastOut;
+    gDec.lastOut = now;
+    if (submitted > 0 && now - submitted > gDec.maxLatency) gDec.maxLatency = now - submitted;
+    gDec.frames++;
+    pthread_mutex_unlock(&gDecLock);
+
+    Link *link = (__bridge Link *)refCon;
+    CMVideoFormatDescriptionRef fd = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, image, &fd) != noErr || !fd) return;
+    CMSampleTimingInfo timing;
+    timing.duration = kCMTimeInvalid;
+    timing.presentationTimeStamp = pts;
+    timing.decodeTimeStamp = kCMTimeInvalid;
+    CMSampleBufferRef sb = NULL;
+    OSStatus st = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, image, true, NULL, NULL, fd, &timing, &sb);
+    CFRelease(fd);
+    if (st != noErr || !sb) return;
+    // Literal key string (same value as the CoreMedia constant).
+    CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+    if (att && CFArrayGetCount(att) > 0) {
+        CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
+        CFDictionarySetValue(d, CFSTR("DisplayImmediately"), kCFBooleanTrue);
+    }
+    AVSampleBufferDisplayLayer *layer = link.view.videoLayer;
+    if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [layer flush];
+        link.needKey = YES;
+    } else {
+        [layer enqueueSampleBuffer:sb];
+    }
+    CFRelease(sb);
+}
 
 @implementation Link
 
@@ -236,10 +321,22 @@ static const double kSleepAfterSeconds = 30;
         if (a.length < sizeof(struct sockaddr_in)) continue;
         struct sockaddr_in sin;
         memcpy(&sin, a.bytes, sizeof(sin));
-        if (sin.sin_family == AF_INET) {
+        if (sin.sin_family != AF_INET) continue;
+        if (isReachedByCable(sin.sin_addr)) {
             [self connectTo:sin];
             return;
         }
+        if (self.fallbackAddr) continue;
+        // Not on the cable (Wi-Fi): use it only if no cable address shows up within 2 seconds.
+        self.fallbackAddr = [NSData dataWithBytes:&sin length:sizeof(sin)];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSData *addr = self.fallbackAddr;
+            self.fallbackAddr = nil;
+            if (self.busy || !addr) return;
+            struct sockaddr_in other;
+            memcpy(&other, addr.bytes, sizeof(other));
+            [self connectTo:other];
+        });
     }
 }
 
@@ -248,6 +345,7 @@ static const double kSleepAfterSeconds = 30;
 - (void)connectTo:(struct sockaddr_in)sin {
     if (self.busy) return;
     self.busy = YES;
+    self.fallbackAddr = nil;
     [self.browser stop];
     self.browser = nil;
     [self.resolving stop];
@@ -302,6 +400,7 @@ static const double kSleepAfterSeconds = 30;
         });
 
         // Reset the decoding state for the new connection.
+        [self destroySession];
         if (self.format) { CFRelease(self.format); self.format = NULL; }
         self.lastSPS = nil;
         self.lastPPS = nil;
@@ -367,9 +466,14 @@ static const double kSleepAfterSeconds = 30;
                         double sysPct = st > sysTotal0 ? (double)(sb - sysBusy0) / (double)(st - sysTotal0) * 100.0 : 0;
                         double load[1] = { 0 };
                         getloadavg(load, 1);
-                        uint8_t msg[5 + 32];
+                        DecStats ds;
+                        pthread_mutex_lock(&gDecLock);
+                        ds = gDec;
+                        gDec.frames = 0; gDec.maxGap = 0; gDec.maxLatency = 0;
+                        pthread_mutex_unlock(&gDecLock);
+                        uint8_t msg[5 + 48];
                         msg[0] = MsgStats;
-                        writeBE32(msg + 1, 32);
+                        writeBE32(msg + 1, 48);
                         writeBE32(msg + 5, frames);
                         writeBE32(msg + 9, (uint32_t)maxGap);
                         writeBE32(msg + 13, (uint32_t)(procPct * 10));
@@ -378,6 +482,10 @@ static const double kSleepAfterSeconds = 30;
                         writeBE32(msg + 25, failed);
                         writeBE32(msg + 29, (uint32_t)(load[0] * 100));
                         writeBE32(msg + 33, (uint32_t)(maxHandle * 10));
+                        writeBE32(msg + 37, ds.frames);
+                        writeBE32(msg + 41, (uint32_t)ds.maxGap);
+                        writeBE32(msg + 45, (uint32_t)(ds.maxLatency * 10));
+                        writeBE32(msg + 49, (uint32_t)gDecHW);
                         if (!writeAll(fd, msg, sizeof(msg))) { alive = NO; break; }
                         windowStart = t1;
                         maxGap = 0; handleMs = 0; maxHandle = 0; frames = 0; failed = 0;
@@ -387,6 +495,7 @@ static const double kSleepAfterSeconds = 30;
             }
         }
         close(fd);
+        [self destroySession];
         NSLog(@"disconnected");
         [self finish];
     }
@@ -439,6 +548,40 @@ static const double kSleepAfterSeconds = 30;
 
 // MARK: decoding
 
+- (void)destroySession {
+    VTDecompressionSessionRef s = self.session;
+    self.session = NULL;
+    if (s) {
+        VTDecompressionSessionWaitForAsynchronousFrames(s);
+        VTDecompressionSessionInvalidate(s);
+        CFRelease(s);
+    }
+}
+
+- (void)rebuildSession {
+    [self destroySession];
+    if (!self.format) return;
+    NSDictionary *attrs = @{ @"IOSurfaceProperties": @{} };
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = decodeOutput;
+    cb.decompressionOutputRefCon = (__bridge void *)self;
+    VTDecompressionSessionRef s = NULL;
+    OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, self.format, NULL,
+                                               (__bridge CFDictionaryRef)attrs, &cb, &s);
+    if (st != noErr || !s) {
+        NSLog(@"decoder creation failed: %d", (int)st);
+        return;
+    }
+    VTSessionSetProperty(s, CFSTR("RealTime"), kCFBooleanTrue);
+    CFTypeRef hw = NULL;
+    OSStatus pst = VTSessionCopyProperty(s, CFSTR("UsingHardwareAcceleratedVideoDecoder"), kCFAllocatorDefault, &hw);
+    int flag = 0;
+    if (pst == noErr && hw && CFGetTypeID(hw) == CFBooleanGetTypeID()) flag = CFBooleanGetValue(hw) ? 2 : 1;
+    if (hw) CFRelease(hw);
+    gDecHW = flag;
+    self.session = s;
+}
+
 - (void)handleParams:(NSData *)p {
     if (p.length < 8) return;
     const uint8_t *b = p.bytes;
@@ -461,6 +604,7 @@ static const double kSleepAfterSeconds = 30;
         self.format = fd;
         self.lastSPS = sps;
         self.lastPPS = pps;
+        [self rebuildSession];
     } else {
         NSLog(@"format description failed: %d", (int)st);
     }
@@ -495,16 +639,7 @@ static const double kSleepAfterSeconds = 30;
     CFRelease(block);
     if (st != noErr || !sample) return NO;
 
-    // Show the frame as soon as it is decoded, and mark delta frames as non-sync.
-    CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sample, true);
-    if (att && CFArrayGetCount(att) > 0) {
-        CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
-        // Literal key strings (same values as the CoreMedia constants): the constants
-        // are not resolved correctly when linking with the new SDK for macOS 10.13.
-        CFDictionarySetValue(d, CFSTR("DisplayImmediately"), kCFBooleanTrue);
-        if (!isKey) CFDictionarySetValue(d, CFSTR("NotSync"), kCFBooleanTrue);
-    }
-
+    // Decode asynchronously; decodeOutput shows each picture as soon as it is ready.
     AVSampleBufferDisplayLayer *layer = self.view.videoLayer;
     if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
         [layer flush];
@@ -512,8 +647,20 @@ static const double kSleepAfterSeconds = 30;
         CFRelease(sample);
         return NO;
     }
-    [layer enqueueSampleBuffer:sample];
+    VTDecompressionSessionRef session = self.session;
+    if (!session) { CFRelease(sample); return NO; }
+    double submitted = CFAbsoluteTimeGetCurrent() * 1000.0;
+    uintptr_t tag = 0;
+    memcpy(&tag, &submitted, sizeof(tag));
+    VTDecodeInfoFlags info = 0;
+    OSStatus dst = VTDecompressionSessionDecodeFrame(session, sample, kVTDecodeFrame_EnableAsynchronousDecompression,
+                                                     (void *)tag, &info);
     CFRelease(sample);
+    if (dst != noErr) {
+        NSLog(@"decode failed: %d", (int)dst);
+        if (dst == kVTInvalidSessionErr) [self rebuildSession];
+        return NO;
+    }
     return YES;
 }
 

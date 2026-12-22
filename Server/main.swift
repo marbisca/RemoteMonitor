@@ -154,6 +154,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var statMaxCaptureGap = 0.0   // longest time between two captured frames (ms)
     var statMaxEncode = 0.0       // longest time from submitting a frame to the encoder until it is done (ms)
     var statMaxSend = 0.0         // longest time from handing a frame to the network until it is sent (ms)
+    var statMaxSendGap = 0.0      // longest time between two consecutive frames handed to the network (ms)
+    var statTiny = 0              // frames smaller than 500 bytes: the picture did not change
+    var lastSendAt = 0.0          // time of the previous frame handed to the network (ms)
     var lastCaptureAt = 0.0
     var statTimer: DispatchSourceTimer?
 
@@ -260,10 +263,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self = self else { return }
             if self.streaming {
                 let secs = 5.0
-                log(String(format: "stats: captured %.1f/s, sent %.1f/s, skipped %.1f/s, %.1f Mbit/s, max inflight %d, longest capture gap %.0f ms, slowest encode %.0f ms, slowest send %.0f ms",
+                log(String(format: "stats: captured %.1f/s, sent %.1f/s, skipped %.1f/s, %.1f Mbit/s, max inflight %d, longest capture gap %.0f ms, slowest encode %.0f ms, slowest send %.0f ms, longest send gap %.0f ms, unchanged frames %.1f/s",
                            Double(self.statCaptured) / secs, Double(self.statSent) / secs,
                            Double(self.statSkipped) / secs, Double(self.statBytes) * 8 / secs / 1e6,
-                           self.statMaxInflight, self.statMaxCaptureGap, self.statMaxEncode, self.statMaxSend))
+                           self.statMaxInflight, self.statMaxCaptureGap, self.statMaxEncode, self.statMaxSend, self.statMaxSendGap, Double(self.statTiny) / secs))
             }
             self.statCaptured = 0
             self.statSent = 0
@@ -273,6 +276,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             self.statMaxCaptureGap = 0
             self.statMaxEncode = 0
             self.statMaxSend = 0
+            self.statMaxSendGap = 0
+            self.statTiny = 0
         }
         t.resume()
         statTimer = t
@@ -325,7 +330,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             c.cancel()
             return
         }
-        log("client connecting")
+        log("client connecting from \(c.endpoint)")
         dropClient()
         conn = c
         c.stateUpdateHandler = { [weak self] state in
@@ -395,6 +400,13 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             func v(_ i: Int) -> Double { Double(payload.u32(at: i * 4)) }
             log(String(format: "client stats: received %.1f/s, longest gap %.0f ms, process CPU %.0f%%, system CPU %.0f%%, handling %.1f ms/frame, keyframe requests %.0f, load %.2f, slowest frame handling %.1f ms",
                        v(0) / 5.0, v(1), v(2) / 10.0, v(4) / 10.0, v(3) / 100.0, v(5), v(6) / 100.0, v(7) / 10.0))
+            // Decoder measurements (newer clients send 12 values instead of 8).
+            if payload.count >= 48 {
+                let kinds = ["unknown", "software", "hardware"]
+                let hw = min(Int(v(11)), 2)
+                log(String(format: "client decoder: %@, pictures out %.1f/s, longest gap between pictures %.0f ms, slowest decode %.1f ms",
+                           kinds[hw], v(8) / 5.0, v(9), v(10) / 10.0))
+            }
         default:
             break
         }
@@ -664,7 +676,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
 
         statSent += 1
         statBytes += total
+        if total < 500 { statTiny += 1 }
         let sentAt = CFAbsoluteTimeGetCurrent() * 1000
+        if lastSendAt > 0 { statMaxSendGap = max(statMaxSendGap, sentAt - lastSendAt) }
+        lastSendAt = sentAt
         c.send(content: makeMessage(.frame, payload), completion: .contentProcessed { [weak self] _ in
             let doneAt = CFAbsoluteTimeGetCurrent() * 1000
             self?.q.async {
