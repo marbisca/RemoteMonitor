@@ -22,7 +22,8 @@ mkdir -p "$OUT"
 make_bundle() {
   local name="$1" id="$2" minos="$3"
   local app="$OUT/$name.app"
-  mkdir -p "$app/Contents/MacOS"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  cp "Assets/$name.icns" "$app/Contents/Resources/$name.icns"
   cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,6 +33,7 @@ make_bundle() {
   <key>CFBundleIdentifier</key><string>$id</string>
   <key>CFBundleExecutable</key><string>$name</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>$name</string>
   <key>CFBundleVersion</key><string>3</string>
   <key>CFBundleShortVersionString</key><string>1.2</string>
   <key>LSMinimumSystemVersion</key><string>$minos</string>
