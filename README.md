@@ -1,4 +1,4 @@
-# Remote Monitor
+# Remote Monitor: use an old iMac as a wired external monitor
 
 Turns an old iMac into a wired external monitor for a Mac. The Mac creates a virtual 1920x1080 display, captures it, encodes it as H.264 and sends it over an Ethernet cable to the iMac, which shows it full screen. Keyboard and mouse stay on the Mac; the iMac only displays the picture.
 
@@ -162,3 +162,7 @@ The stream is not encrypted and there is no password. By default the server acce
 - **"Address already in use" in the log**: another server instance is running. Run `pgrep -fl RemoteMonitorServer` and keep a single process.
 - **Restart the server service**: `launchctl kickstart -k gui/$(id -u)/local.remotemonitor.server`
 - **Stream freezes on a Mac without a monitor**: attach a monitor or an HDMI dummy plug.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
