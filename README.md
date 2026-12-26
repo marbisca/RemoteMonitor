@@ -7,6 +7,20 @@ Turns an old iMac into a wired external monitor for a Mac. The Mac creates a vir
 
 The virtual display uses private CoreGraphics classes (`CGVirtualDisplay`), so the server cannot be distributed through the App Store.
 
+## Quick start
+
+1. **Cable.** Connect the two computers with an Ethernet cable.
+2. **On the Mac**
+   - Download `RemoteMonitorServer-macOS12.3.zip` from the latest release, unzip it and move the app to Applications.
+   - Open it. macOS blocks it because it is not notarized: go to System Settings → Privacy & Security, scroll down and click **Open Anyway** (macOS 12: System Preferences → Security & Privacy → General).
+   - Follow the setup window: allow Screen Recording, restart the app, tick **Start at login**.
+3. **On the iMac**
+   - Download `RemoteMonitorClient-macOS10.13.zip`, unzip it and move the app to Applications.
+   - Open it with right-click → Open.
+   - Add it to System Preferences → Users & Groups → Login Items.
+
+The picture appears on the iMac after a few seconds. If it stays black, set the fixed addresses described in [Connecting the two computers with a cable](#connecting-the-two-computers-with-a-cable).
+
 ## Requirements
 
 | | Server | Client |
@@ -46,14 +60,14 @@ The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects t
 ### Server (Mac)
 
 1. Download `RemoteMonitorServer-macOS12.3.zip` and unzip it.
-2. Move `RemoteMonitorServer.app` to `~/Applications`.
-3. The app is not notarized. Remove the download quarantine flag in Terminal:
+2. Move `RemoteMonitorServer.app` to `~/Applications` or `/Applications`.
+3. The app is not notarized. Allow it with **Open Anyway** as in the quick start, or remove the download quarantine flag in Terminal (use the folder where the app is):
    ```
    xattr -dr com.apple.quarantine ~/Applications/RemoteMonitorServer.app
    ```
-4. Open the app. A monitor icon appears in the menu bar.
-5. When macOS asks for Screen Recording, open System Settings → Privacy & Security → Screen & System Audio Recording, turn on RemoteMonitorServer, then quit the app from its menu and open it again.
-6. In the menu, tick **Start at login**.
+4. Open the app. A monitor icon appears in the menu bar and the setup window opens.
+5. In the setup window click **Open Settings...**, turn on RemoteMonitorServer in the Screen Recording list, then click **Restart App**.
+6. Tick **Start at login** in the setup window or in the menu.
 
 A virtual display needs no physical monitor, but a Mac with no monitor attached can stop updating it after a stream restart. A screen or an HDMI dummy plug on the Mac avoids this.
 
@@ -88,6 +102,7 @@ Server menu-bar items (settings are stored per user):
 | Port… | TCP port (default 54321) |
 | Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
 | iMac screen off after… | Seconds without a stream before the iMac turns its screen off |
+| Setup... | Opens the setup window: Screen Recording permission, start at login, iMac connection |
 | Restart stream | Restarts capture and encoder |
 | Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |

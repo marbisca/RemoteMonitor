@@ -813,6 +813,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     let offItem = NSMenuItem()
     let wifiItem = NSMenuItem()
     var hotKeyRef: EventHotKeyRef?
+    weak var setup: SetupWindow?
     var wakeTimer: Timer?
     let agentPlist = NSHomeDirectory() + "/Library/LaunchAgents/local.remotemonitor.server.plist"
     let bitrateMenu = NSMenu()
@@ -893,6 +894,8 @@ final class MenuController: NSObject, NSMenuDelegate {
 
         let restartItem = NSMenuItem(title: "Restart stream", action: #selector(restartStream), keyEquivalent: "")
         restartItem.target = self
+        let setupItem = NSMenuItem(title: "Setup...", action: #selector(openSetup), keyEquivalent: "")
+        setupItem.target = self
         let logItem = NSMenuItem(title: "Open log", action: #selector(openLog), keyEquivalent: "")
         logItem.target = self
         let quitItem = NSMenuItem(title: "Quit Remote Monitor Server", action: #selector(quit), keyEquivalent: "")
@@ -914,6 +917,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(wifiItem)
         menu.addItem(sleepItem)
         menu.addItem(.separator())
+        menu.addItem(setupItem)
         menu.addItem(restartItem)
         menu.addItem(logItem)
         menu.addItem(.separator())
@@ -1000,7 +1004,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         refineItem.state = refine ? .on : .off
         rangeItem.state = fullRange ? .on : .off
         wifiItem.state = allowWiFi ? .on : .off
-        loginItem.state = FileManager.default.fileExists(atPath: agentPlist) ? .on : .off
+        loginItem.state = startsAtLogin ? .on : .off
         for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
         for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
         // The icon is dimmed while the iMac is not receiving the picture.
@@ -1059,8 +1063,14 @@ final class MenuController: NSObject, NSMenuDelegate {
         refresh()
     }
 
+    var startsAtLogin: Bool { FileManager.default.fileExists(atPath: agentPlist) }
+
+    @objc func openSetup() { setup?.show() }
+
     // "Start at login" is a LaunchAgent that starts this app and restarts it after a crash (not after Quit).
     @objc func toggleLogin() {
+        // The path of a temporary copy is not valid at the next login.
+        if SetupWindow.runsFromTemporaryCopy && !startsAtLogin { openSetup(); return }
         if FileManager.default.fileExists(atPath: agentPlist) {
             try? FileManager.default.removeItem(atPath: agentPlist)
         } else {
@@ -1161,16 +1171,193 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 }
 
+// MARK: - Setup window
+
+// Shown at the first start, whenever the Screen Recording permission is missing, and from the menu ("Setup...").
+final class SetupWindow: NSObject, NSWindowDelegate {
+    private unowned let menu: MenuController
+    private var window: NSWindow?
+    private var timer: Timer?
+
+    private let moveIcon = NSImageView()
+    private let permissionIcon = NSImageView()
+    private let loginIcon = NSImageView()
+    private let clientIcon = NSImageView()
+    private let permissionText = NSTextField(wrappingLabelWithString: "")
+    private let clientText = NSTextField(wrappingLabelWithString: "")
+    private let settingsButton = NSButton()
+    private let restartButton = NSButton()
+    private let loginBox = NSButton()
+    private var moveRow = NSView()
+
+    init(menu: MenuController) {
+        self.menu = menu
+        super.init()
+    }
+
+    // macOS runs a downloaded app from a temporary read-only copy until it is moved with the Finder.
+    static var runsFromTemporaryCopy: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
+
+    var isNeeded: Bool {
+        if !CGPreflightScreenCaptureAccess() || SetupWindow.runsFromTemporaryCopy { return true }
+        return !UserDefaults.standard.bool(forKey: "setupDone") && !menu.startsAtLogin
+    }
+
+    func show() {
+        if window == nil { build() }
+        refresh()
+        timer?.invalidate()
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        NSApp.activate(ignoringOtherApps: true)
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+        UserDefaults.standard.set(true, forKey: "setupDone")
+    }
+
+    private func build() {
+        settingsButton.title = "Open Settings..."
+        settingsButton.action = #selector(openSettings)
+        restartButton.title = "Restart App"
+        restartButton.action = #selector(restart)
+        for b in [settingsButton, restartButton] {
+            b.bezelStyle = .rounded
+            b.target = self
+        }
+        loginBox.setButtonType(.switch)
+        loginBox.title = "Start at login"
+        loginBox.target = self
+        loginBox.action = #selector(toggleLogin)
+        let done = NSButton(title: "Done", target: self, action: #selector(close))
+        done.keyEquivalent = "\r"
+
+        moveRow = row(moveIcon, "Move the app to the Applications folder",
+                      NSTextField(wrappingLabelWithString: "Quit the app from its menu, move it with the Finder, then open it again."), [])
+        let rows = [
+            moveRow,
+            row(permissionIcon, "Allow Screen Recording", permissionText, [settingsButton, restartButton]),
+            row(loginIcon, "Start automatically",
+                NSTextField(wrappingLabelWithString: "The iMac shows the picture every time you log in to this Mac."), [loginBox]),
+            row(clientIcon, "Connect the iMac", clientText, [])
+        ]
+        // The flexible space pushes the button to the right edge.
+        let space = NSView()
+        space.setContentHuggingPriority(.init(1), for: .horizontal)
+        let bottom = NSStackView(views: [space, done])
+        bottom.widthAnchor.constraint(equalToConstant: 410).isActive = true
+        let stack = NSStackView(views: rows + [bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 18
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "Remote Monitor Setup"
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.contentView = stack
+        window = w
+    }
+
+    // One step: state icon, title, explanation and its controls.
+    private func row(_ icon: NSImageView, _ title: String, _ detail: NSTextField, _ controls: [NSView]) -> NSView {
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .boldSystemFont(ofSize: 13)
+        detail.preferredMaxLayoutWidth = 380
+        detail.textColor = .secondaryLabelColor
+        var views: [NSView] = [heading, detail]
+        if !controls.isEmpty { views.append(NSStackView(views: controls)) }
+        let text = NSStackView(views: views)
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 5
+        text.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let line = NSStackView(views: [icon, text])
+        line.alignment = .top
+        line.spacing = 10
+        return line
+    }
+
+    private func mark(_ icon: NSImageView, _ ok: Bool) {
+        icon.image = NSImage(systemSymbolName: ok ? "checkmark.circle.fill" : "circle",
+                             accessibilityDescription: ok ? "Done" : "To do")
+        icon.contentTintColor = ok ? .systemGreen : .secondaryLabelColor
+    }
+
+    private func refresh() {
+        let temporary = SetupWindow.runsFromTemporaryCopy
+        let allowed = CGPreflightScreenCaptureAccess()
+        moveRow.isHidden = !temporary
+        mark(moveIcon, !temporary)
+        mark(permissionIcon, allowed)
+        permissionText.stringValue = allowed
+            ? "Allowed."
+            : "Open Settings, turn on RemoteMonitorServer in the list, then restart the app."
+        settingsButton.isHidden = allowed
+        restartButton.isHidden = allowed
+        loginBox.isEnabled = !temporary
+        loginBox.state = menu.startsAtLogin ? .on : .off
+        mark(loginIcon, menu.startsAtLogin)
+        mark(clientIcon, menu.status.streaming)
+        clientText.stringValue = menu.status.streaming
+            ? "Connected (\(menu.status.width)x\(menu.status.height))."
+            : "Connect the Ethernet cable and open RemoteMonitorClient on the iMac. It is found automatically."
+
+        // Fit the window to its content, which changes with the state of the steps.
+        if let w = window, let content = w.contentView {
+            content.layoutSubtreeIfNeeded()
+            let size = content.fittingSize
+            if abs(size.height - content.frame.height) > 1 || abs(size.width - content.frame.width) > 1 { w.setContentSize(size) }
+        }
+    }
+
+    @objc private func openSettings() {
+        // The request adds the app to the Screen Recording list.
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // The permission takes effect only in a new process.
+    @objc private func restart() {
+        if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "local.remotemonitor.server" {
+            exit(1)   // started by the LaunchAgent: launchd starts it again after a non-zero exit
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        do {
+            try p.run()
+            NSApp.terminate(nil)
+        } catch {
+            log("restart failed: \(error)")
+        }
+    }
+
+    @objc private func toggleLogin() {
+        menu.toggleLogin()
+        refresh()
+    }
+
+    @objc private func close() { window?.close() }
+}
+
 // MARK: - main
 
 let config = Config.parse()
 log("RemoteMonitorServer starting, port \(config.port)")
 
-// Ask for the Screen Recording permission if it has not been granted yet.
-if !CGPreflightScreenCaptureAccess() {
-    log("screen recording permission missing, requesting")
-    _ = CGRequestScreenCaptureAccess()
-}
+// The setup window asks for the permission.
+if !CGPreflightScreenCaptureAccess() { log("screen recording permission missing") }
 
 // Keep the process out of App Nap so frames are never delayed.
 let activity = ProcessInfo.processInfo.beginActivity(
@@ -1182,6 +1369,9 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let server = Server(cfg: config)
 let menuController = MenuController(server: server)
+let setupWindow = SetupWindow(menu: menuController)
+menuController.setup = setupWindow
 server.onStatus = { st in menuController.update(st) }
 server.start()
+if setupWindow.isNeeded { DispatchQueue.main.async { setupWindow.show() } }
 app.run()
