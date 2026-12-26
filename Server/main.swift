@@ -3,7 +3,8 @@ import Network
 import ScreenCaptureKit
 import VideoToolbox
 import CoreMedia
-import CoreImage
+import SystemConfiguration
+import Carbon.HIToolbox
 
 // RemoteMonitorServer
 // Runs on the Mac mini. Creates a virtual display, captures it, encodes it as H.264
@@ -16,7 +17,72 @@ func log(_ s: String) {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
     let line = "\(f.string(from: Date())) \(s)\n"
+    logLock.lock()
+    defer { logLock.unlock() }
+    rotateLogIfNeeded()
     FileHandle.standardError.write(line.data(using: .utf8)!)
+}
+
+private let logLock = NSLock()
+private let kMaxLogBytes = 5_000_000
+
+// When the log file passes 5 MB it is copied to RemoteMonitorServer.old.log (replacing the previous copy) and emptied.
+// Does nothing when stderr is not the log file (server started from Terminal).
+private func rotateLogIfNeeded() {
+    let path = NSHomeDirectory() + "/Library/Logs/RemoteMonitorServer.log"
+    let oldPath = NSHomeDirectory() + "/Library/Logs/RemoteMonitorServer.old.log"
+    var opened = stat()
+    var named = stat()
+    guard fstat(STDERR_FILENO, &opened) == 0, opened.st_size > kMaxLogBytes,
+          lstat(path, &named) == 0, opened.st_ino == named.st_ino, opened.st_dev == named.st_dev else { return }
+    try? FileManager.default.removeItem(atPath: oldPath)
+    try? FileManager.default.copyItem(atPath: path, toPath: oldPath)
+    ftruncate(STDERR_FILENO, 0)
+    lseek(STDERR_FILENO, 0, SEEK_SET)
+}
+
+// MARK: - Network path
+
+// True when the address is on the subnet of an active local interface that is not Wi-Fi (the cable).
+func isOnCable(_ endpoint: NWEndpoint) -> Bool {
+    guard case let .hostPort(host, _) = endpoint else { return false }
+    let ip: IPv4Address
+    switch host {
+    case .ipv4(let v4):
+        ip = v4
+    case .ipv6(let v6):
+        guard let v4 = v6.asIPv4 else { return false }
+        ip = v4
+    default:
+        return false
+    }
+    let remote = ip.rawValue.u32(at: 0)
+
+    guard let all = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return false }
+    var wifi = Set<String>()
+    for itf in all {
+        if let type = SCNetworkInterfaceGetInterfaceType(itf), let name = SCNetworkInterfaceGetBSDName(itf),
+           (type as String) == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+            wifi.insert(name as String)
+        }
+    }
+
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return false }
+    defer { freeifaddrs(list) }
+    var next = list
+    while let entry = next {
+        let a = entry.pointee
+        next = a.ifa_next
+        guard let addr = a.ifa_addr, let mask = a.ifa_netmask, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+        let flags = Int32(bitPattern: a.ifa_flags)
+        guard flags & IFF_RUNNING != 0, flags & (IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+              !wifi.contains(String(cString: a.ifa_name)) else { continue }
+        let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+        let bits = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+        if bits != 0, local & bits == remote & bits { return true }
+    }
+    return false
 }
 
 // MARK: - Status shown in the menu bar
@@ -128,9 +194,6 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var fps: Int
     var showCursor: Bool
     var sleepAfter: Int                       // seconds without a server after which the iMac turns its screen off
-    var stillPicture: Bool                    // send a lossless PNG when the picture stops changing
-    var stillSentFor = 0.0
-    let ciContext = CIContext()
     var fullRange: Bool                       // capture with levels 0-255 instead of 16-235
     var refine: Bool                          // resend a still picture a few times so the encoder improves its quality
     var refineStep = 0
@@ -140,6 +203,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var pacingTimer: DispatchSourceTimer?
     var frameIsNew = false
     var enabled = true
+    var asleep = false                        // the Mac is in standby; independent from "enabled"
+    var monitorOff = false                    // "Turn off monitor" was used; cleared by the next key press or mouse use
+    var allowWiFi: Bool                       // accept clients that are not on the cable
+    var lastRefused = ""
     var streaming = false
     var clientW = 0
     var clientH = 0
@@ -171,7 +238,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         pacing = ud.bool(forKey: "pacing")
         refine = (ud.object(forKey: "refine") as? Bool) ?? true
         fullRange = (ud.object(forKey: "fullRange") as? Bool) ?? true
-        stillPicture = ud.bool(forKey: "stillPicture")
+        allowWiFi = ud.bool(forKey: "allowWiFi")
         let sa = ud.integer(forKey: "sleepAfter")
         sleepAfter = sa >= 5 ? sa : 30
         super.init()
@@ -187,8 +254,51 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     func setEnabled(_ on: Bool) {
         enabled = on
         log(on ? "streaming enabled" : "streaming disabled")
-        if !on { dropClient() }
+        updateListener()
         notify()
+    }
+
+    // The port is open only while a client is wanted. It is closed, instead of refusing clients,
+    // because the iMac can wake its screen on every connection.
+    var wantsClient: Bool { enabled && !asleep && !monitorOff }
+
+    func updateListener() {
+        if wantsClient {
+            if listener == nil { startListener() }
+        } else {
+            listener?.cancel()
+            listener = nil
+            dropClient()
+        }
+    }
+
+    // Standby: close the stream so the iMac turns its screen off, open it again on wake.
+    func setAsleep(_ on: Bool) {
+        guard asleep != on else { return }
+        asleep = on
+        log(on ? "Mac going to standby, streaming suspended" : "Mac awake, streaming resumed")
+        updateListener()
+    }
+
+    // "Turn off monitor": tell the iMac to turn its screen off quickly, then close the stream.
+    func turnMonitorOff() {
+        monitorOff = true
+        log("monitor off")
+        guard let c = conn else { updateListener(); return }
+        var d = Data()
+        d.appendU32(5)   // shortest delay the client accepts; the normal value is sent again on reconnect
+        c.send(content: makeMessage(.config, d), completion: .contentProcessed { [weak self] _ in
+            self?.q.async { self?.updateListener() }
+        })
+        // Close the stream even if the message cannot be delivered.
+        q.asyncAfter(deadline: .now() + 1) { [weak self] in self?.updateListener() }
+    }
+
+    func turnMonitorOn() {
+        guard monitorOff else { return }
+        monitorOff = false
+        log("monitor on")
+        updateListener()
     }
 
     // Applies changed bitrate, frame rate or cursor setting to a running stream.
@@ -207,32 +317,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         if w < 640 || h < 480 { w = cfg.width; h = cfg.height }
         _ = onMain { screen.create(width: w, height: h) }
 
-        startListener()
+        q.async { self.updateListener() }
         startStatTimer()
         startRefineTimer()
-    }
-
-    // After 250 ms without changes, the whole screen is sent once as a lossless PNG (once per pause).
-    func sendStill(_ pb: CVPixelBuffer) {
-        let now = CFAbsoluteTimeGetCurrent() * 1000
-        guard now - lastCaptureAt >= 250, stillSentFor != lastCaptureAt, let c = conn else { return }
-        stillSentFor = lastCaptureAt
-        let snapshot = lastCaptureAt
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let image = CIImage(cvPixelBuffer: pb)
-            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-                  let png = self.ciContext.pngRepresentation(of: image, format: .RGBA8, colorSpace: cs, options: [:]) else {
-                log("still picture: PNG encoding failed")
-                return
-            }
-            self.q.async {
-                // Drop it if the screen changed while the PNG was being made.
-                guard self.lastCaptureAt == snapshot, c === self.conn else { return }
-                log("still picture sent, \(png.count / 1024) KB")
-                c.send(content: makeMessage(.still, png), completion: .contentProcessed { _ in })
-            }
-        }
     }
 
     // When the picture stops changing, the encoder keeps the quality of the last moving frame.
@@ -243,7 +330,6 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in
             guard let self = self, self.streaming, self.session != nil,
                   let pb = self.lastBuffer, self.lastCaptureAt > 0 else { return }
-            if self.stillPicture { self.sendStill(pb); return }
             guard self.refine else { return }
             let now = CFAbsoluteTimeGetCurrent() * 1000
             guard now - self.lastCaptureAt >= 150, self.refineStep < 4, now - self.lastRefineAt >= 100 else { return }
@@ -292,7 +378,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     func restartListener() {
         listener?.cancel()
         listener = nil
-        q.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.startListener() }
+        q.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.updateListener() }
     }
 
     // Tells the iMac after how many seconds without a server it turns its screen off.
@@ -314,22 +400,41 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             l.newConnectionHandler = { [weak self] c in
                 self?.q.async { self?.accept(c) }
             }
-            l.stateUpdateHandler = { state in log("listener: \(state)") }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                log("listener: \(state)")
+                // For example the port is still in use: try again.
+                if case .failed = state, let self = self, let l = l, l === self.listener {
+                    l.cancel()
+                    self.listener = nil
+                    self.retryListener()
+                }
+            }
             l.start(queue: q)
             listener = l
         } catch {
             log("listener failed: \(error)")
+            retryListener()
         }
+    }
+
+    func retryListener() {
+        q.asyncAfter(deadline: .now() + 2) { [weak self] in self?.updateListener() }
     }
 
     // MARK: connection handling (all on q)
 
     func accept(_ c: NWConnection) {
-        guard enabled else {
-            log("client refused, streaming disabled")
+        guard wantsClient else { c.cancel(); return }
+        guard allowWiFi || isOnCable(c.endpoint) else {
+            // Logged once per address: the client tries again every few seconds.
+            var from = "\(c.endpoint)"
+            if case let .hostPort(host, _) = c.endpoint { from = "\(host)" }
+            if from != lastRefused { log("client \(from) refused, not on the cable") }
+            lastRefused = from
             c.cancel()
             return
         }
+        lastRefused = ""
         log("client connecting from \(c.endpoint)")
         dropClient()
         conn = c
@@ -457,7 +562,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         sc.width = w
         sc.height = h
         sc.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        sc.pixelFormat = stillPicture ? kCVPixelFormatType_32BGRA : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        sc.pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         sc.queueDepth = 3
         sc.showsCursor = showCursor
         sc.colorSpaceName = CGColorSpace.sRGB
@@ -702,10 +807,13 @@ final class MenuController: NSObject, NSMenuDelegate {
     let pacingItem = NSMenuItem()
     let refineItem = NSMenuItem()
     let rangeItem = NSMenuItem()
-    let stillItem = NSMenuItem()
     let loginItem = NSMenuItem()
     let portItem = NSMenuItem()
     let sleepItem = NSMenuItem()
+    let offItem = NSMenuItem()
+    let wifiItem = NSMenuItem()
+    var hotKeyRef: EventHotKeyRef?
+    var wakeTimer: Timer?
     let agentPlist = NSHomeDirectory() + "/Library/LaunchAgents/local.remotemonitor.server.plist"
     let bitrateMenu = NSMenu()
     let fpsMenu = NSMenu()
@@ -721,7 +829,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     var pacing: Bool
     var refine: Bool
     var fullRange: Bool
-    var stillPicture: Bool
+    var allowWiFi: Bool
 
     init(server: Server) {
         self.server = server
@@ -731,34 +839,37 @@ final class MenuController: NSObject, NSMenuDelegate {
         pacing = server.pacing
         refine = server.refine
         fullRange = server.fullRange
-        stillPicture = server.stillPicture
+        allowWiFi = server.allowWiFi
         super.init()
 
         statusLine.isEnabled = false
         enableItem.title = "Streaming enabled"
         enableItem.action = #selector(toggleEnabled)
         enableItem.target = self
+        offItem.title = "Turn off monitor"
+        offItem.action = #selector(turnOffMonitor)
+        offItem.target = self
         cursorItem.title = "Show mouse cursor"
         cursorItem.action = #selector(toggleCursor)
         cursorItem.target = self
-        pacingItem.title = "Even frame pacing (experimental)"
+        pacingItem.title = "Even frame pacing"
         pacingItem.action = #selector(togglePacing)
         pacingItem.target = self
         refineItem.title = "Sharpen still picture"
         refineItem.action = #selector(toggleRefine)
         refineItem.target = self
-        rangeItem.title = "Full color range (experimental)"
+        rangeItem.title = "Full color range"
         rangeItem.action = #selector(toggleRange)
         rangeItem.target = self
-        stillItem.title = "Lossless still picture (experimental)"
-        stillItem.action = #selector(toggleStill)
-        stillItem.target = self
         loginItem.title = "Start at login"
         loginItem.action = #selector(toggleLogin)
         loginItem.target = self
         portItem.title = "Port..."
         portItem.action = #selector(askPort)
         portItem.target = self
+        wifiItem.title = "Allow Wi-Fi connections"
+        wifiItem.action = #selector(toggleWiFi)
+        wifiItem.target = self
         sleepItem.title = "iMac screen off after..."
         sleepItem.action = #selector(askSleep)
         sleepItem.target = self
@@ -790,16 +901,17 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(statusLine)
         menu.addItem(.separator())
         menu.addItem(enableItem)
+        menu.addItem(offItem)
         menu.addItem(bitrateItem)
         menu.addItem(fpsItem)
         menu.addItem(cursorItem)
         menu.addItem(pacingItem)
         menu.addItem(refineItem)
         menu.addItem(rangeItem)
-        menu.addItem(stillItem)
         menu.addItem(.separator())
         menu.addItem(loginItem)
         menu.addItem(portItem)
+        menu.addItem(wifiItem)
         menu.addItem(sleepItem)
         menu.addItem(.separator())
         menu.addItem(restartItem)
@@ -816,6 +928,55 @@ final class MenuController: NSObject, NSMenuDelegate {
             } else {
                 b.title = "RM"
             }
+        }
+        refresh()
+        observeStandby()
+        registerResumeHotKey()
+    }
+
+    // Suspends the stream before standby and resumes it on wake.
+    private func observeStandby() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            // Wait (at most 2 seconds) so the connection is closed before the Mac sleeps.
+            let done = DispatchSemaphore(value: 0)
+            self.server.q.async {
+                self.server.setAsleep(true)
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 2)
+        }
+        // The screen wake notification is a fallback in case the system one is missed.
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                self.server.q.async { self.server.setAsleep(false) }
+            }
+        }
+    }
+
+    // Control-Option-Command-M turns streaming back on even when no screen is visible.
+    // A Carbon hot key needs no Accessibility permission.
+    private func registerResumeHotKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+            Unmanaged<MenuController>.fromOpaque(userData!).takeUnretainedValue().resumeStreaming()
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        let id = EventHotKeyID(signature: OSType(0x524D4F4E), id: 1)
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(controlKey | optionKey | cmdKey), id,
+                                         GetApplicationEventTarget(), 0, &hotKeyRef)
+        if status != noErr { log("resume hot key not available (\(status))") }
+    }
+
+    func resumeStreaming() {
+        enabled = true
+        wakeTimer?.invalidate()
+        server.q.async {
+            self.server.setAsleep(false)
+            self.server.turnMonitorOn()
+            self.server.setEnabled(true)
         }
         refresh()
     }
@@ -838,7 +999,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         pacingItem.state = pacing ? .on : .off
         refineItem.state = refine ? .on : .off
         rangeItem.state = fullRange ? .on : .off
-        stillItem.state = stillPicture ? .on : .off
+        wifiItem.state = allowWiFi ? .on : .off
         loginItem.state = FileManager.default.fileExists(atPath: agentPlist) ? .on : .off
         for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
         for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
@@ -853,6 +1014,25 @@ final class MenuController: NSObject, NSMenuDelegate {
         let on = enabled
         server.q.async { self.server.setEnabled(on) }
         refresh()
+    }
+
+    // Turns the iMac screen off until a key is pressed or the mouse is used on this Mac.
+    @objc func turnOffMonitor() {
+        wakeTimer?.invalidate()
+        server.q.async { self.server.turnMonitorOff() }
+        let start = Date()
+        let anyInput = CGEventType(rawValue: ~0)!
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] t in
+            guard let self = self else { return }
+            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+            // Input newer than 3 seconds after the click (the click itself is ignored).
+            if idle < Date().timeIntervalSince(start) - 3 {
+                t.invalidate()
+                self.server.q.async { self.server.turnMonitorOn() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        wakeTimer = timer
     }
 
     @objc func pickBitrate(_ sender: NSMenuItem) {
@@ -933,11 +1113,12 @@ final class MenuController: NSObject, NSMenuDelegate {
         server.q.async { self.server.sleepAfter = v; self.server.sendConfig() }
     }
 
-    @objc func toggleStill() {
-        stillPicture.toggle()
-        UserDefaults.standard.set(stillPicture, forKey: "stillPicture")
-        let v = stillPicture
-        server.q.async { self.server.stillPicture = v; self.server.restartPipeline() }
+    // When it is turned off, a client connected over Wi-Fi is dropped and refused.
+    @objc func toggleWiFi() {
+        allowWiFi.toggle()
+        UserDefaults.standard.set(allowWiFi, forKey: "allowWiFi")
+        let v = allowWiFi
+        server.q.async { self.server.allowWiFi = v; self.server.dropClient() }
         refresh()
     }
 

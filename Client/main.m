@@ -25,7 +25,7 @@
 #include <pthread.h>
 
 // Wire protocol (same as the server): 1 byte type, 4 bytes big-endian length, payload.
-enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgStill = 6, MsgConfig = 7 };
+enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgConfig = 7 };
 static NSString *const kBrowseType = @"_imacmonitor._tcp.";
 static const uint16_t kDefaultPort = 54321;
 
@@ -116,7 +116,6 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 
 @interface VideoView : NSView
 @property (nonatomic, strong) AVSampleBufferDisplayLayer *videoLayer;
-@property (nonatomic, strong) CALayer *stillLayer;   // lossless picture shown while the screen is still
 @end
 
 @implementation VideoView
@@ -128,11 +127,6 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
         _videoLayer.backgroundColor = [NSColor blackColor].CGColor;
         self.layer = _videoLayer;
         self.wantsLayer = YES;
-        _stillLayer = [CALayer layer];
-        _stillLayer.frame = CGRectMake(0, 0, frame.size.width, frame.size.height);
-        _stillLayer.contentsGravity = kCAGravityResize;
-        _stillLayer.hidden = YES;
-        [_videoLayer addSublayer:_stillLayer];
     }
     return self;
 }
@@ -171,7 +165,6 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (nonatomic) BOOL busy;                      // a connection thread is running (main thread only)
 @property (nonatomic, strong) id activity;            // keeps the iMac awake while connected
 @property (nonatomic, strong) id standbyActivity;     // keeps the iMac itself awake (screen may sleep)
-@property (atomic) BOOL stillShown;                  // the lossless picture is on screen
 @property (atomic) BOOL connected;                   // a stream is currently being received
 @property (nonatomic) BOOL noSleep;                   // never put the iMac to sleep when the server is away
 @property (nonatomic) CFAbsoluteTime idleSince;       // last moment the link was up (main thread only)
@@ -376,10 +369,11 @@ static const double kSleepAfterSeconds = 30;
 
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // Writing to a closed connection returns an error instead of killing the app.
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         int rcvbuf = 4 << 20;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         NSLog(@"connected to server");
-        self.connected = YES;
 
         // Detect a dead server quickly even if the TCP connection is not closed cleanly.
         int keep = 1, idle = 5, intvl = 2, cnt = 3;
@@ -387,17 +381,6 @@ static const double kSleepAfterSeconds = 30;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.view.videoLayer.hidden = NO;
-            // Turn the screen on (declares user activity for 2 seconds).
-            [self wakeDisplay];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ [self wakeDisplay]; });
-            self.activity = [[NSProcessInfo processInfo]
-                beginActivityWithOptions:(NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled)
-                                  reason:@"Showing the remote monitor"];
-        });
 
         // Reset the decoding state for the new connection.
         [self destroySession];
@@ -432,6 +415,9 @@ static const double kSleepAfterSeconds = 30;
                 NSMutableData *payload = [NSMutableData dataWithLength:len];
                 if (len > 0 && !readExact(fd, payload.mutableBytes, len)) { alive = NO; break; }
 
+                // A refused connection closes without any message and leaves the screen off.
+                if (!self.connected) [self streamStarted];
+
                 if (hdr[0] == MsgParams) {
                     [self handleParams:payload];
                 } else if (hdr[0] == MsgConfig) {
@@ -440,14 +426,11 @@ static const double kSleepAfterSeconds = 30;
                         uint32_t v = readBE32(payload.bytes);
                         [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"sleepAfter"];
                     }
-                } else if (hdr[0] == MsgStill) {
-                    [self showStill:payload];
                 } else if (hdr[0] == MsgFrame) {
                     double t0 = CFAbsoluteTimeGetCurrent() * 1000.0;
                     if (lastArrival > 0 && t0 - lastArrival > maxGap) maxGap = t0 - lastArrival;
                     lastArrival = t0;
                     BOOL ok = [self handleFrame:payload];
-                    if (self.stillShown) [self hideStill];
                     double t1 = CFAbsoluteTimeGetCurrent() * 1000.0;
                     handleMs += t1 - t0;
                     if (t1 - t0 > maxHandle) maxHandle = t1 - t0;
@@ -501,48 +484,32 @@ static const double kSleepAfterSeconds = 30;
     }
 }
 
+// The server accepted this client: turn the screen on and keep it on.
+- (void)streamStarted {
+    self.connected = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.view.videoLayer.hidden = NO;
+        // Turn the screen on (declares user activity for 2 seconds).
+        [self wakeDisplay];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self wakeDisplay]; });
+        self.activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled)
+                              reason:@"Showing the remote monitor"];
+    });
+}
+
 - (void)finish {
     self.connected = NO;
     dispatch_async(dispatch_get_main_queue(), ^{
         // No signal: show a black screen instead of the last frame.
         [self.view.videoLayer flushAndRemoveImage];
         self.view.videoLayer.hidden = YES;
-        self.view.stillLayer.hidden = YES;
-        self.stillShown = NO;
         if (self.activity) {
             [[NSProcessInfo processInfo] endActivity:self.activity];
             self.activity = nil;
         }
         self.busy = NO;
-    });
-}
-
-// MARK: still picture
-
-- (void)showStill:(NSData *)png {
-    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:png];
-    CGImageRef cg = rep.CGImage;
-    if (!cg) return;
-    CGImageRetain(cg);
-    self.stillShown = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.view.stillLayer.contents = (__bridge id)cg;
-        self.view.stillLayer.hidden = NO;
-        [CATransaction commit];
-        CGImageRelease(cg);
-    });
-}
-
-- (void)hideStill {
-    self.stillShown = NO;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.view.stillLayer.hidden = YES;
-        self.view.stillLayer.contents = nil;
-        [CATransaction commit];
     });
 }
 

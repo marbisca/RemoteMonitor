@@ -20,7 +20,7 @@ Both computers need an Ethernet port, or an adapter, and one Ethernet cable betw
 
 ## Connecting the two computers with a cable
 
-The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects to TCP port 54321, so any addresses on the same link work. When the server is reachable both by cable and by Wi-Fi, the client uses the cable; with no cable it uses Wi-Fi, where motion is less smooth. Fixed addresses make the link ready at every power-on, without waiting for automatic addressing.
+The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects to TCP port 54321, so any addresses on the same link work. When the server is reachable both by cable and by Wi-Fi, the client uses the cable. With no cable it uses Wi-Fi, where motion is less smooth; this needs **Allow Wi-Fi connections** in the server menu. Fixed addresses make the link ready at every power-on, without waiting for automatic addressing.
 
 1. Connect one Ethernet cable directly between the two computers. No router or switch is needed. Keep Wi-Fi on if the computers need internet access.
 2. On the Mac (server):
@@ -76,19 +76,20 @@ Server menu-bar items (settings are stored per user):
 | Item | Meaning |
 |---|---|
 | Status line | Waiting for iMac / iMac connected (WxH) / Streaming disabled |
-| Streaming enabled | Starts and stops the stream. When it is off, the iMac screen goes black and then turns off |
+| Streaming enabled | Starts and stops the stream. When it is off, the iMac screen goes black and then turns off. **⌃⌥⌘M** turns it back on. In standby the stream is suspended and resumes on wake |
+| Turn off monitor | Turns the iMac screen off after a few seconds while the Mac keeps working. A key press or mouse movement on the Mac, or **⌃⌥⌘M**, turns it back on |
 | Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
 | Frame rate | 30 or 60 fps |
 | Show mouse cursor | Draws the pointer in the stream |
 | Even frame pacing | Sends frames at regular intervals (smoother motion) |
 | Sharpen still picture | Resends a sharper frame after the picture stops changing |
 | Full color range | Full-range YCbCr capture |
-| Lossless still picture | Sends a PNG of the still picture |
 | Start at login | Installs or removes the LaunchAgent `local.remotemonitor.server` |
 | Port… | TCP port (default 54321) |
+| Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
 | iMac screen off after… | Seconds without a stream before the iMac turns its screen off |
 | Restart stream | Restarts capture and encoder |
-| Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` |
+| Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |
 
 Banding on translucent areas comes from 8-bit 4:2:0 H.264. Turning on System Settings → Accessibility → Display → **Reduce transparency** on the Mac removes it.
@@ -130,13 +131,12 @@ TCP, one message = 1 byte type + 4 bytes big-endian length + payload.
 | params | 2 | server → client | H.264 SPS/PPS |
 | frame | 3 | server → client | flag byte + AVCC access unit |
 | requestKey | 4 | client → server | none |
-| stats | 5 | client → server | 8 × u32 |
-| still | 6 | server → client | PNG |
+| stats | 5 | client → server | 12 × u32 |
 | config | 7 | server → client | u32 seconds before the iMac screen turns off |
 
 ## Security
 
-The stream is not encrypted and the server accepts any client that can reach its TCP port, on every active network. Use it on networks you trust, or connect the two computers only with the cable.
+The stream is not encrypted and there is no password. By default the server accepts only clients on the subnet of a wired interface; when the Ethernet port is connected to a router or switch, this includes every device on that network. With **Allow Wi-Fi connections** on, it accepts any client that can reach its TCP port. Connect the two computers directly with the cable, or use networks you trust.
 
 ## Troubleshooting
 
@@ -145,5 +145,5 @@ The stream is not encrypted and the server accepts any client that can reach its
 - **iMac stays black**: check the menu status line, the cable, the addresses (`ping`), and that both apps are running. The log is in `~/Library/Logs/RemoteMonitorServer.log`.
 - **Log shows error -3801 (TCC denied)**: the Screen Recording permission is missing; grant it and restart the server.
 - **"Address already in use" in the log**: another server instance is running. Run `pgrep -fl RemoteMonitorServer` and keep a single process.
-- **Restart the server service**: `pkill RemoteMonitorServer; sleep 2; launchctl kickstart -k gui/$(id -u)/local.remotemonitor.server`
+- **Restart the server service**: `launchctl kickstart -k gui/$(id -u)/local.remotemonitor.server`
 - **Stream freezes on a Mac without a monitor**: attach a monitor or an HDMI dummy plug.

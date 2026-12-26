@@ -9,12 +9,13 @@ enum MsgType: UInt8 {
     case frame = 3        // server -> client: flag(1 = keyframe) + H.264 data in AVCC format
     case requestKey = 4   // client -> server: ask for a keyframe
     case config = 7       // server -> client: seconds without a server after which the iMac screen turns off (u32)
-    case still = 6        // server -> client: PNG of the whole screen, shown until the next video frame arrives
-    case stats = 5        // client -> server: 8 x u32, measured over about 5 seconds:
+    case stats = 5        // client -> server: 12 x u32, measured over about 5 seconds:
                           // frames received, longest gap between frames (ms), process CPU (x10 %),
                           // average time to handle one frame (x100 ms), system CPU (x10 %),
                           // frames that needed a keyframe again, 1-minute load average (x100),
-                          // slowest handling of one frame (x10 ms)
+                          // slowest handling of one frame (x10 ms),
+                          // pictures decoded, longest gap between pictures (ms), slowest decode (x10 ms),
+                          // decoder (0 unknown, 1 software, 2 hardware)
 }
 
 // Bonjour service type. The server advertises it without the trailing dot,
