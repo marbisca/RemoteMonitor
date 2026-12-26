@@ -104,6 +104,7 @@ Server menu-bar items (settings are stored per user):
 | iMac screen off after… | Seconds without a stream before the iMac turns its screen off |
 | Setup... | Opens the setup window: Screen Recording permission, start at login, iMac connection |
 | Restart stream | Restarts capture and encoder |
+| Detailed log | Off by default: also writes the streaming statistics to the log every 5 seconds |
 | Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |
 

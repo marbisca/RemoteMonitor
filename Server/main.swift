@@ -206,13 +206,14 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var asleep = false                        // the Mac is in standby; independent from "enabled"
     var monitorOff = false                    // "Turn off monitor" was used; cleared by the next key press or mouse use
     var allowWiFi: Bool                       // accept clients that are not on the cable
+    var detailedLog: Bool                     // also log the statistics, every 5 seconds
     var lastRefused = ""
     var streaming = false
     var clientW = 0
     var clientH = 0
     var onStatus: ((Status) -> Void)?
 
-    // Frame statistics, logged every 5 seconds while streaming (all on q).
+    // Frame statistics, collected while streaming and logged every 5 seconds with "Detailed log" (all on q).
     var statCaptured = 0
     var statSent = 0
     var statSkipped = 0
@@ -239,6 +240,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         refine = (ud.object(forKey: "refine") as? Bool) ?? true
         fullRange = (ud.object(forKey: "fullRange") as? Bool) ?? true
         allowWiFi = ud.bool(forKey: "allowWiFi")
+        detailedLog = ud.bool(forKey: "detailedLog")
         let sa = ud.integer(forKey: "sleepAfter")
         sleepAfter = sa >= 5 ? sa : 30
         super.init()
@@ -347,7 +349,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         t.schedule(deadline: .now() + 5, repeating: 5)
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
-            if self.streaming {
+            if self.streaming && self.detailedLog {
                 let secs = 5.0
                 log(String(format: "stats: captured %.1f/s, sent %.1f/s, skipped %.1f/s, %.1f Mbit/s, max inflight %d, longest capture gap %.0f ms, slowest encode %.0f ms, slowest send %.0f ms, longest send gap %.0f ms, unchanged frames %.1f/s",
                            Double(self.statCaptured) / secs, Double(self.statSent) / secs,
@@ -501,7 +503,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             forceKey = true
             if let pb = lastBuffer { encode(pb) }
         case .stats:
-            guard payload.count >= 32 else { return }
+            guard detailedLog, payload.count >= 32 else { return }
             func v(_ i: Int) -> Double { Double(payload.u32(at: i * 4)) }
             log(String(format: "client stats: received %.1f/s, longest gap %.0f ms, process CPU %.0f%%, system CPU %.0f%%, handling %.1f ms/frame, keyframe requests %.0f, load %.2f, slowest frame handling %.1f ms",
                        v(0) / 5.0, v(1), v(2) / 10.0, v(4) / 10.0, v(3) / 100.0, v(5), v(6) / 100.0, v(7) / 10.0))
@@ -812,6 +814,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     let sleepItem = NSMenuItem()
     let offItem = NSMenuItem()
     let wifiItem = NSMenuItem()
+    let detailItem = NSMenuItem()
     var hotKeyRef: EventHotKeyRef?
     weak var setup: SetupWindow?
     var wakeTimer: Timer?
@@ -831,6 +834,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     var refine: Bool
     var fullRange: Bool
     var allowWiFi: Bool
+    var detailedLog: Bool
 
     init(server: Server) {
         self.server = server
@@ -841,6 +845,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         refine = server.refine
         fullRange = server.fullRange
         allowWiFi = server.allowWiFi
+        detailedLog = server.detailedLog
         super.init()
 
         statusLine.isEnabled = false
@@ -871,6 +876,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         wifiItem.title = "Allow Wi-Fi connections"
         wifiItem.action = #selector(toggleWiFi)
         wifiItem.target = self
+        detailItem.title = "Detailed log"
+        detailItem.action = #selector(toggleDetailedLog)
+        detailItem.target = self
         sleepItem.title = "iMac screen off after..."
         sleepItem.action = #selector(askSleep)
         sleepItem.target = self
@@ -919,6 +927,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(setupItem)
         menu.addItem(restartItem)
+        menu.addItem(detailItem)
         menu.addItem(logItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
@@ -1004,6 +1013,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         refineItem.state = refine ? .on : .off
         rangeItem.state = fullRange ? .on : .off
         wifiItem.state = allowWiFi ? .on : .off
+        detailItem.state = detailedLog ? .on : .off
         loginItem.state = startsAtLogin ? .on : .off
         for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
         for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
@@ -1129,6 +1139,15 @@ final class MenuController: NSObject, NSMenuDelegate {
         UserDefaults.standard.set(allowWiFi, forKey: "allowWiFi")
         let v = allowWiFi
         server.q.async { self.server.allowWiFi = v; self.server.dropClient() }
+        refresh()
+    }
+
+    // Statistics in the log, for troubleshooting.
+    @objc func toggleDetailedLog() {
+        detailedLog.toggle()
+        UserDefaults.standard.set(detailedLog, forKey: "detailedLog")
+        let v = detailedLog
+        server.q.async { self.server.detailedLog = v }
         refresh()
     }
 
