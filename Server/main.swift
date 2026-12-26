@@ -909,26 +909,50 @@ final class MenuController: NSObject, NSMenuDelegate {
         let quitItem = NSMenuItem(title: "Quit Remote Monitor Server", action: #selector(quit), keyEquivalent: "")
         quitItem.target = self
 
+        // Help text shown when the pointer rests on an entry.
+        enableItem.toolTip = "Sends the picture to the iMac."
+        offItem.toolTip = "Turns the iMac screen off. Any key or mouse movement turns it back on."
+        bitrateItem.toolTip = "Higher values give a sharper picture and use more bandwidth."
+        fpsItem.toolTip = "Frames per second sent to the iMac."
+        cursorItem.toolTip = "Includes the mouse pointer in the picture."
+        pacingItem.toolTip = "Sends frames at regular intervals for smoother motion."
+        refineItem.toolTip = "Sends a sharper frame after the picture stops changing."
+        rangeItem.toolTip = "Uses the full color range, for deeper blacks and whites."
+        wifiItem.toolTip = "Also accepts the iMac over Wi-Fi. When off, only the cable is allowed."
+        portItem.toolTip = "Changes the TCP port used by the server."
+        loginItem.toolTip = "Starts the server when you log in."
+        sleepItem.toolTip = "How long the iMac waits without a picture before turning its screen off."
+        setupItem.toolTip = "Checks permissions, startup and the iMac connection."
+        restartItem.toolTip = "Restarts screen capture and video encoding."
+        detailItem.toolTip = "Writes streaming statistics to the log every 5 seconds."
+        logItem.toolTip = "Opens the server log file."
+        quitItem.toolTip = "Stops the server until it is opened again or you log in."
+
+        func symbol(_ mi: NSMenuItem, _ name: String) {
+            mi.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        }
+        func group(_ title: String, _ icon: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for mi in items { sub.addItem(mi) }
+            parent.submenu = sub
+            symbol(parent, icon)
+            return parent
+        }
+        symbol(enableItem, "play.circle")
+        symbol(offItem, "moon")
+        symbol(quitItem, "power")
+
         menu.addItem(statusLine)
         menu.addItem(.separator())
         menu.addItem(enableItem)
         menu.addItem(offItem)
-        menu.addItem(bitrateItem)
-        menu.addItem(fpsItem)
-        menu.addItem(cursorItem)
-        menu.addItem(pacingItem)
-        menu.addItem(refineItem)
-        menu.addItem(rangeItem)
         menu.addItem(.separator())
-        menu.addItem(loginItem)
-        menu.addItem(portItem)
-        menu.addItem(wifiItem)
-        menu.addItem(sleepItem)
-        menu.addItem(.separator())
-        menu.addItem(setupItem)
-        menu.addItem(restartItem)
-        menu.addItem(detailItem)
-        menu.addItem(logItem)
+        menu.addItem(group("Picture", "photo",
+                           [bitrateItem, fpsItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem]))
+        menu.addItem(group("Connection", "network", [wifiItem, portItem]))
+        menu.addItem(group("General", "gearshape", [loginItem, sleepItem, .separator(), setupItem]))
+        menu.addItem(group("Troubleshooting", "wrench.and.screwdriver", [restartItem, detailItem, logItem]))
         menu.addItem(.separator())
         menu.addItem(quitItem)
         menu.delegate = self

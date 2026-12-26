@@ -85,27 +85,27 @@ To quit the client, connect a keyboard to the iMac and press Cmd+Q (Windows+Q on
 
 On the Mac, System Settings → Displays shows a second display (1920x1080). Arrange it like any other monitor; the iMac shows it.
 
-Server menu-bar items (settings are stored per user):
+Server menu-bar items (settings are stored per user; resting the pointer on an item shows what it does):
 
 | Item | Meaning |
 |---|---|
 | Status line | Waiting for iMac / iMac connected (WxH) / Streaming disabled |
 | Streaming enabled | Starts and stops the stream. When it is off, the iMac screen goes black and then turns off. **⌃⌥⌘M** turns it back on. In standby the stream is suspended and resumes on wake |
 | Turn off monitor | Turns the iMac screen off after a few seconds while the Mac keeps working. A key press or mouse movement on the Mac, or **⌃⌥⌘M**, turns it back on |
-| Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
-| Frame rate | 30 or 60 fps |
-| Show mouse cursor | Draws the pointer in the stream |
-| Even frame pacing | Sends frames at regular intervals (smoother motion) |
-| Sharpen still picture | Resends a sharper frame after the picture stops changing |
-| Full color range | Full-range YCbCr capture |
-| Start at login | Installs or removes the LaunchAgent `local.remotemonitor.server` |
-| Port… | TCP port (default 54321) |
-| Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
-| iMac screen off after… | Seconds without a stream before the iMac turns its screen off |
-| Setup... | Opens the setup window: Screen Recording permission, start at login, iMac connection |
-| Restart stream | Restarts capture and encoder |
-| Detailed log | Off by default: also writes the streaming statistics to the log every 5 seconds |
-| Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
+| Picture ▸ Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
+| Picture ▸ Frame rate | 30 or 60 fps |
+| Picture ▸ Show mouse cursor | Draws the pointer in the stream |
+| Picture ▸ Even frame pacing | Sends frames at regular intervals (smoother motion) |
+| Picture ▸ Sharpen still picture | Resends a sharper frame after the picture stops changing |
+| Picture ▸ Full color range | Full-range YCbCr capture |
+| Connection ▸ Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
+| Connection ▸ Port… | TCP port (default 54321) |
+| General ▸ Start at login | Installs or removes the LaunchAgent `local.remotemonitor.server` |
+| General ▸ iMac screen off after… | Seconds without a stream before the iMac turns its screen off |
+| General ▸ Setup... | Opens the setup window: Screen Recording permission, start at login, iMac connection |
+| Troubleshooting ▸ Restart stream | Restarts capture and encoder |
+| Troubleshooting ▸ Detailed log | Off by default: also writes the streaming statistics to the log every 5 seconds |
+| Troubleshooting ▸ Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |
 
 Banding on translucent areas comes from 8-bit 4:2:0 H.264. Turning on System Settings → Accessibility → Display → **Reduce transparency** on the Mac removes it.
