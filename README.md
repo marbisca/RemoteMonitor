@@ -11,8 +11,8 @@ The virtual display uses private CoreGraphics classes (`CGVirtualDisplay`), so t
 
 | | Server | Client |
 |---|---|---|
-| Computer | Mac with Apple silicon | Intel Mac (tested on an iMac 11,2, 4 GB) |
-| macOS | 14 or later | 10.13 High Sierra or later (tested on 10.13.6) |
+| Computer | Mac with Apple silicon, or Intel Mac (not tested) | Intel Mac (tested on an iMac 11,2, 4 GB) |
+| macOS | 12.3 Monterey or later (tested on macOS 27) | 10.13 High Sierra or later (tested on 10.13.6) |
 | Permission | Screen Recording | none |
 | Network | Ethernet port (cable to the iMac) | Ethernet port |
 
@@ -39,13 +39,13 @@ The client finds the server through Bonjour (`_imacmonitor._tcp`) and connects t
    ifconfig en0 | grep media
    ```
    The replies must arrive, and the media line shows `1000baseT <full-duplex>` on a Gigabit link. If the Ethernet service is not `en0`, check the interface name in System Settings → Network.
-5. Leave the router field empty on both sides, and keep Wi-Fi above Ethernet in the service order (System Settings → Network → ⋯ → Set Service Order), so internet traffic keeps using Wi-Fi.
+5. On macOS 12 the same panels are in System Preferences instead of System Settings. Leave the router field empty on both sides, and keep Wi-Fi above Ethernet in the service order (System Settings → Network → ⋯ → Set Service Order), so internet traffic keeps using Wi-Fi.
 
 ## Installing from the release files
 
 ### Server (Mac)
 
-1. Download `RemoteMonitorServer-arm64.zip` and unzip it.
+1. Download `RemoteMonitorServer-macOS12.3.zip` and unzip it.
 2. Move `RemoteMonitorServer.app` to `~/Applications`.
 3. The app is not notarized. Remove the download quarantine flag in Terminal:
    ```
@@ -96,11 +96,11 @@ Banding on translucent areas comes from 8-bit 4:2:0 H.264. Turning on System Set
 
 ## Building from source
 
-Requirements: Xcode Command Line Tools (`xcode-select --install`) on an Apple silicon Mac with macOS 14 or later.
+Requirements: Xcode Command Line Tools (`xcode-select --install`) on an Apple silicon Mac with a recent macOS.
 
 | Script | What it does |
 |---|---|
-| `build.sh` | Builds `build/RemoteMonitorServer.app` (arm64) and `build/RemoteMonitorClient.app` (x86_64, macOS 10.13 target) |
+| `build.sh` | Builds `build/RemoteMonitorServer.app` (universal arm64 + x86_64, macOS 12.3 target) and `build/RemoteMonitorClient.app` (x86_64, macOS 10.13 target) |
 | `dist.sh` | Builds both with an ad-hoc signature and writes the release zips to `dist/` |
 | `update-server.sh` | Builds, installs the server in `~/Applications` and restarts its LaunchAgent |
 | `install-server-agent.sh` | Writes and loads the LaunchAgent `~/Library/LaunchAgents/local.remotemonitor.server.plist` |

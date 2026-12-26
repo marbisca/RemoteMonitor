@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the server (this Mac, Apple silicon) and the client (Intel, macOS 10.13 for the iMac).
+# Builds the server (universal: Apple silicon and Intel, macOS 12.3) and the client (Intel, macOS 10.13 for the iMac).
 # Run from any folder:  bash /path/to/RemoteMonitor/build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -43,12 +43,24 @@ make_bundle() {
 EOF
 }
 
-echo "== Server (arm64, this Mac) =="
-make_bundle "RemoteMonitorServer" "local.remotemonitor.server" "14.0"
-swiftc -swift-version 5 -O \
-  -import-objc-header Server/CGVirtualDisplayPrivate.h \
-  Server/main.swift Shared/Protocol.swift \
-  -o "$OUT/RemoteMonitorServer.app/Contents/MacOS/RemoteMonitorServer"
+echo "== Server (universal, macOS 12.3) =="
+SERVER_MIN="12.3"
+make_bundle "RemoteMonitorServer" "local.remotemonitor.server" "$SERVER_MIN"
+# The target sets the oldest macOS the server runs on; without it swiftc uses the version of this Mac.
+SERVER_BIN="$OUT/RemoteMonitorServer.app/Contents/MacOS/RemoteMonitorServer"
+for ARCH in arm64 x86_64; do
+  # The Command Line Tools have no Intel copy of the Swift compatibility libraries. They only fix
+  # Swift concurrency and parameter packs on older systems, which the server does not use.
+  COMPAT=""
+  if [ "$ARCH" = "x86_64" ]; then COMPAT="-runtime-compatibility-version none"; fi
+  # $COMPAT is unquoted on purpose: it holds two arguments, or none.
+  swiftc -swift-version 5 -O -target "$ARCH-apple-macos$SERVER_MIN" $COMPAT \
+    -import-objc-header Server/CGVirtualDisplayPrivate.h \
+    Server/main.swift Shared/Protocol.swift \
+    -o "$OUT/server-$ARCH"
+done
+lipo -create "$OUT/server-arm64" "$OUT/server-x86_64" -output "$SERVER_BIN"
+rm -f "$OUT/server-arm64" "$OUT/server-x86_64"
 codesign --force --sign "$SIGN_ID" "$OUT/RemoteMonitorServer.app"
 
 echo "== Client (x86_64, macOS 10.13, for the iMac) =="
