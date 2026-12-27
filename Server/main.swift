@@ -717,8 +717,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     func setCodec(_ c: Codec) {
         codec = c
         log("codec \(c.name)")
-        restartPipeline()
-        notify()
+        // The client reconnects within a few seconds and starts with a new decoder: changing codec
+        // on an open connection can leave its picture frozen.
+        dropClient()
     }
 
     // MARK: capture + encode pipeline
@@ -1052,6 +1053,8 @@ final class MenuController: NSObject, NSMenuDelegate {
     let refineItem = NSMenuItem()
     let rangeItem = NSMenuItem()
     let ditherItem = NSMenuItem()
+    var helpLabels: [ObjectIdentifier: NSTextField] = [:]
+    let helpHint = "Point at an item to see what it does."
     let loginItem = NSMenuItem()
     let portItem = NSMenuItem()
     let sleepItem = NSMenuItem()
@@ -1156,17 +1159,17 @@ final class MenuController: NSObject, NSMenuDelegate {
         codecMenu.autoenablesItems = false
         let codecItem = NSMenuItem(title: "Codec", action: nil, keyEquivalent: "")
         codecItem.submenu = codecMenu
-        codecItem.toolTip = "H.264 is light for old computers. H.265 needs less bandwidth but more work on the iMac. 10-bit can reduce the bands in soft shades."
+        codecItem.representedObject = "H.264 is light for old computers. H.265 needs less bandwidth but more work on the iMac. 10-bit can reduce the bands in soft shades."
         controlItem.title = "Control iMac"
         controlItem.action = #selector(toggleControl)
         controlItem.target = self
         controlItem.keyEquivalent = "i"
         controlItem.keyEquivalentModifierMask = [.control, .option, .command]
-        controlItem.toolTip = "Shows the iMac's own desktop and uses this mouse and keyboard on it. The same keys bring you back."
+        controlItem.representedObject = "Shows the iMac's own desktop and uses this mouse and keyboard on it. The same keys bring you back."
         pairItem.title = "Pair with iMac..."
         pairItem.action = #selector(startPairing)
         pairItem.target = self
-        pairItem.toolTip = "Lets this Mac control the iMac, with a code shown on the iMac screen."
+        pairItem.representedObject = "Lets this Mac control the iMac, with a code shown on the iMac screen."
         let bitrateItem = NSMenuItem(title: "Video quality (bitrate)", action: nil, keyEquivalent: "")
         bitrateItem.submenu = bitrateMenu
         let fpsItem = NSMenuItem(title: "Frame rate", action: nil, keyEquivalent: "")
@@ -1181,34 +1184,36 @@ final class MenuController: NSObject, NSMenuDelegate {
         let quitItem = NSMenuItem(title: "Quit Remote Monitor Server", action: #selector(quit), keyEquivalent: "")
         quitItem.target = self
 
-        // Help text shown when the pointer rests on an entry.
-        enableItem.toolTip = "Sends the picture to the iMac."
-        offItem.toolTip = "Turns the iMac screen off. Any key or mouse movement turns it back on."
-        bitrateItem.toolTip = "Higher values give a sharper picture and use more bandwidth."
-        fpsItem.toolTip = "Frames per second sent to the iMac."
-        cursorItem.toolTip = "Includes the mouse pointer in the picture."
-        pacingItem.toolTip = "Sends frames at regular intervals for smoother motion."
-        refineItem.toolTip = "Sends a sharper frame after the picture stops changing."
-        rangeItem.toolTip = "Uses the full color range, for deeper blacks and whites."
-        ditherItem.toolTip = "Needed by iMacs that cannot show 10-bit pictures. Turn it off if the iMac has a recent macOS and a 10-bit screen."
-        wifiItem.toolTip = "Also accepts the iMac over Wi-Fi. When off, only the cable is allowed."
-        portItem.toolTip = "Changes the TCP port used by the server."
-        loginItem.toolTip = "Starts the server when you log in."
-        sleepItem.toolTip = "How long the iMac waits without a picture before turning its screen off."
-        setupItem.toolTip = "Checks permissions, startup and the iMac connection."
-        restartItem.toolTip = "Restarts screen capture and video encoding."
-        detailItem.toolTip = "Writes streaming statistics to the log every 5 seconds."
-        logItem.toolTip = "Opens the server log file."
-        quitItem.toolTip = "Stops the server until it is opened again or you log in."
+        // Help text of each entry, shown at the bottom of its menu (see addHelp).
+        enableItem.representedObject = "Sends the picture to the iMac."
+        offItem.representedObject = "Turns the iMac screen off. Any key or mouse movement turns it back on."
+        bitrateItem.representedObject = "Higher values give a sharper picture and use more bandwidth."
+        fpsItem.representedObject = "Frames per second sent to the iMac."
+        cursorItem.representedObject = "Includes the mouse pointer in the picture."
+        pacingItem.representedObject = "Sends frames at regular intervals for smoother motion."
+        refineItem.representedObject = "Sends a sharper frame after the picture stops changing."
+        rangeItem.representedObject = "Uses the full color range, for deeper blacks and whites."
+        ditherItem.representedObject = "Needed by iMacs that cannot show 10-bit pictures. Turn it off if the iMac has a recent macOS and a 10-bit screen."
+        wifiItem.representedObject = "Also accepts the iMac over Wi-Fi. When off, only the cable is allowed."
+        portItem.representedObject = "Changes the TCP port used by the server."
+        loginItem.representedObject = "Starts the server when you log in."
+        sleepItem.representedObject = "How long the iMac waits without a picture before turning its screen off."
+        setupItem.representedObject = "Checks permissions, startup and the iMac connection."
+        restartItem.representedObject = "Restarts screen capture and video encoding."
+        detailItem.representedObject = "Writes streaming statistics to the log every 5 seconds."
+        logItem.representedObject = "Opens the server log file."
+        quitItem.representedObject = "Stops the server until it is opened again or you log in."
 
         func symbol(_ mi: NSMenuItem, _ name: String) {
             mi.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         }
-        func group(_ title: String, _ icon: String, _ items: [NSMenuItem]) -> NSMenuItem {
+        func group(_ title: String, _ icon: String, _ help: String, _ items: [NSMenuItem]) -> NSMenuItem {
             let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let sub = NSMenu()
             for mi in items { sub.addItem(mi) }
+            addHelp(to: sub)
             parent.submenu = sub
+            parent.representedObject = help
             symbol(parent, icon)
             return parent
         }
@@ -1223,14 +1228,14 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(controlItem)
         menu.addItem(offItem)
         menu.addItem(.separator())
-        menu.addItem(group("Picture", "photo",
+        menu.addItem(group("Picture", "photo", "Quality, codec and look of the picture on the iMac.",
                            [bitrateItem, fpsItem, codecItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem, ditherItem]))
-        menu.addItem(group("Connection", "network", [pairItem, wifiItem, portItem]))
-        menu.addItem(group("General", "gearshape", [loginItem, sleepItem, .separator(), setupItem]))
-        menu.addItem(group("Troubleshooting", "wrench.and.screwdriver", [restartItem, detailItem, logItem]))
+        menu.addItem(group("Connection", "network", "Pairing with the iMac and network settings.", [pairItem, wifiItem, portItem]))
+        menu.addItem(group("General", "gearshape", "Startup, screen off delay and setup.", [loginItem, sleepItem, .separator(), setupItem]))
+        menu.addItem(group("Troubleshooting", "wrench.and.screwdriver", "Restart the stream and read the log.", [restartItem, detailItem, logItem]))
         menu.addItem(.separator())
         menu.addItem(quitItem)
-        menu.delegate = self
+        addHelp(to: menu)
         item.menu = menu
 
         if let b = item.button {
@@ -1334,7 +1339,34 @@ final class MenuController: NSObject, NSMenuDelegate {
         item.button?.appearsDisabled = !(status.enabled && status.streaming)
     }
 
-    func menuWillOpen(_ menu: NSMenu) { refresh() }
+    func menuWillOpen(_ menu: NSMenu) {
+        refresh()
+        helpLabels[ObjectIdentifier(menu)]?.stringValue = helpHint
+    }
+
+    // Adds a text area at the bottom of a menu that explains the highlighted entry.
+    // Unlike a tooltip it never covers the entries or a submenu.
+    private func addHelp(to menu: NSMenu) {
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 290, height: 64))
+        box.autoresizingMask = [.width]
+        let label = NSTextField(wrappingLabelWithString: helpHint)
+        label.frame = NSRect(x: 14, y: 2, width: 262, height: 58)
+        label.autoresizingMask = [.width]
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.isSelectable = false
+        box.addSubview(label)
+        let mi = NSMenuItem()
+        mi.view = box
+        menu.addItem(.separator())
+        menu.addItem(mi)
+        menu.delegate = self
+        helpLabels[ObjectIdentifier(menu)] = label
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        helpLabels[ObjectIdentifier(menu)]?.stringValue = item?.representedObject as? String ?? helpHint
+    }
 
     @objc func toggleEnabled() {
         enabled.toggle()
@@ -1378,12 +1410,12 @@ final class MenuController: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    // H.265 is kept only if the user confirms within 30 seconds: with a black screen the previous codec comes back by itself.
+    // A new codec is kept only if the user confirms within 30 seconds: with a black screen the previous codec comes back by itself.
     @objc func pickCodec(_ sender: NSMenuItem) {
         let previous = status.codec
         guard let chosen = Codec(rawValue: sender.tag), chosen != previous else { return }
         server.q.async { self.server.setCodec(chosen) }
-        if chosen == .h264 || confirm(chosen.name, orBackTo: previous.name) {
+        if confirm(chosen.name, orBackTo: previous.name) {
             UserDefaults.standard.set(chosen.rawValue, forKey: "codec")
         } else {
             server.q.async { self.server.setCodec(previous) }
@@ -1404,8 +1436,8 @@ final class MenuController: NSObject, NSMenuDelegate {
         dither = on
         server.q.async {
             self.server.dither = on
-            self.server.sendConfig()
-            self.server.restartPipeline()
+            // As for the codec, the client starts again when the change affects the picture.
+            if self.server.activeCodec == .hevc10 { self.server.dropClient() } else { self.server.sendConfig() }
         }
         refresh()
     }

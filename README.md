@@ -85,7 +85,7 @@ To quit the client, connect a keyboard to the iMac and press Cmd+Q (Windows+Q on
 
 On the Mac, System Settings → Displays shows a second display (1920x1080). Arrange it like any other monitor; the iMac shows it.
 
-Server menu-bar items (settings are stored per user; resting the pointer on an item shows what it does):
+Server menu-bar items (settings are stored per user; the text at the bottom of each menu explains the highlighted item):
 
 | Item | Meaning |
 |---|---|
@@ -95,7 +95,7 @@ Server menu-bar items (settings are stored per user; resting the pointer on an i
 | Turn off monitor | Turns the iMac screen off after a few seconds while the Mac keeps working. A key press or mouse movement on the Mac, or **⌃⌥⌘M**, turns it back on |
 | Picture ▸ Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
 | Picture ▸ Frame rate | 30 or 60 fps |
-| Picture ▸ Codec | H.264 (default), H.265 or H.265 10-bit. H.265 must be confirmed within 30 seconds, otherwise the previous codec comes back. Old iMacs decode H.265 in software |
+| Picture ▸ Codec | H.264 (default), H.265 or H.265 10-bit. The iMac reconnects, with a black screen for a few seconds. A change must be confirmed within 30 seconds, otherwise the previous codec comes back. Old iMacs decode H.265 in software |
 | Picture ▸ Show mouse cursor | Draws the pointer in the stream |
 | Picture ▸ Even frame pacing | Sends frames at regular intervals (smoother motion) |
 | Picture ▸ Sharpen still picture | Resends a sharper frame after the picture stops changing |
