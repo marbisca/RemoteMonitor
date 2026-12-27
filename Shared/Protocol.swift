@@ -8,7 +8,8 @@ enum MsgType: UInt8 {
     case params = 2       // server -> client: spsLen(4) sps ppsLen(4) pps
     case frame = 3        // server -> client: flag(1 = keyframe) + H.264 or H.265 data with 4-byte lengths
     case requestKey = 4   // client -> server: ask for a keyframe
-    case config = 7       // server -> client: seconds without a server after which the iMac screen turns off (u32)
+    case config = 7       // server -> client: seconds without a server after which the iMac screen turns off (u32),
+                          // options (u32, optional): bit 0 = show 10-bit pictures without dithering
     case stats = 5        // client -> server: 12 x u32, measured over about 5 seconds:
                           // frames received, longest gap between frames (ms), process CPU (x10 %),
                           // average time to handle one frame (x100 ms), system CPU (x10 %),
@@ -30,6 +31,7 @@ enum MsgType: UInt8 {
 // Capabilities sent by the client in hello.
 let kCapHEVC: UInt32 = 1
 let kCapControl: UInt32 = 2
+let kCapHEVC10: UInt32 = 4     // shows H.265 10-bit
 
 // Bonjour service type. The server advertises it without the trailing dot,
 // the client browses with the trailing dot.

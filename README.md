@@ -95,11 +95,12 @@ Server menu-bar items (settings are stored per user; resting the pointer on an i
 | Turn off monitor | Turns the iMac screen off after a few seconds while the Mac keeps working. A key press or mouse movement on the Mac, or **⌃⌥⌘M**, turns it back on |
 | Picture ▸ Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
 | Picture ▸ Frame rate | 30 or 60 fps |
-| Picture ▸ Codec | H.264 (default) or H.265. H.265 must be confirmed within 30 seconds, otherwise the server goes back to H.264. Old iMacs decode H.265 in software, with a high CPU load |
+| Picture ▸ Codec | H.264 (default), H.265 or H.265 10-bit. H.265 must be confirmed within 30 seconds, otherwise the previous codec comes back. Old iMacs decode H.265 in software |
 | Picture ▸ Show mouse cursor | Draws the pointer in the stream |
 | Picture ▸ Even frame pacing | Sends frames at regular intervals (smoother motion) |
 | Picture ▸ Sharpen still picture | Resends a sharper frame after the picture stops changing |
 | Picture ▸ Full color range | Full-range YCbCr capture |
+| Picture ▸ Dither 10-bit on iMac | On by default. Used with H.265 10-bit: the client reduces the picture to 8 bits with dithering, needed by iMacs that cannot show 10-bit pictures. Turning it off must be confirmed within 30 seconds |
 | Connection ▸ Pair with iMac... | Pairs the two computers with a code shown on the iMac |
 | Connection ▸ Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
 | Connection ▸ Port… | TCP port (default 54321) |
@@ -111,7 +112,7 @@ Server menu-bar items (settings are stored per user; resting the pointer on an i
 | Troubleshooting ▸ Open log | Opens `~/Library/Logs/RemoteMonitorServer.log` (above 5 MB it is moved to `RemoteMonitorServer.old.log`) |
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |
 
-Banding on translucent areas comes from 8-bit 4:2:0 H.264. Turning on System Settings → Accessibility → Display → **Reduce transparency** on the Mac removes it.
+Banding on translucent areas comes from 8-bit video (H.264 and H.265). H.265 10-bit keeps more levels in soft shades, and the client reduces them to 8 bits with dithering (**Dither 10-bit on iMac**). On old iMacs this reduces the bands only in part and adds a little delay. With dithering off the client shows real 10-bit pictures: macOS 10.13 cannot show them (the picture freezes until the previous setting comes back), and this mode has not been tested on an iMac that supports them. Turning on System Settings → Accessibility → Display → **Reduce transparency** on the Mac removes it.
 
 ## Control the iMac
 
@@ -162,7 +163,7 @@ TCP, one message = 1 byte type + 4 bytes big-endian length + payload.
 | frame | 3 | server → client | flag byte + AVCC access unit |
 | requestKey | 4 | client → server | none |
 | stats | 5 | client → server | 12 × u32 |
-| config | 7 | server → client | u32 seconds before the iMac screen turns off |
+| config | 7 | server → client | u32 seconds before the iMac screen turns off, u32 options (bit 0: show 10-bit pictures without dithering) |
 | paramsHEVC | 8 | server → client | H.265 VPS/SPS/PPS |
 | pairRequest | 9 | server → client | none |
 | pairSalt | 10 | client → server | 16-byte salt |

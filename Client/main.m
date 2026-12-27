@@ -23,6 +23,7 @@
 #include <sys/resource.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <emmintrin.h>
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 
@@ -30,7 +31,7 @@
 enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgConfig = 7,
        MsgParamsHEVC = 8, MsgPairRequest = 9, MsgPairSalt = 10, MsgControlOpen = 11, MsgControlAccept = 12,
        MsgControlInput = 13, MsgControlRefused = 14, MsgPairEnd = 15 };
-enum { CapHEVC = 1, CapControl = 2 };
+enum { CapHEVC = 1, CapControl = 2, CapHEVC10 = 4 };
 static NSString *const kBrowseType = @"_imacmonitor._tcp.";
 static const uint16_t kDefaultPort = 54321;
 
@@ -223,6 +224,7 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (nonatomic) BOOL busy;                      // a connection thread is running (main thread only)
 @property (nonatomic, strong) id activity;            // keeps the iMac awake while connected
 @property (nonatomic, strong) id standbyActivity;     // keeps the iMac itself awake (screen may sleep)
+@property (atomic) BOOL direct10;                    // show 10-bit pictures without dithering
 @property (atomic) BOOL connected;                   // a stream is currently being received
 @property (nonatomic) BOOL noSleep;                   // never put the iMac to sleep when the server is away
 @property (nonatomic) CFAbsoluteTime idleSince;       // last moment the link was up (main thread only)
@@ -243,6 +245,7 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (nonatomic) CMVideoFormatDescriptionRef format;
 @property (nonatomic, strong) NSData *lastParams;   // parameter sets in use
 @property (nonatomic) BOOL lastHEVC;
+@property (nonatomic) BOOL tenBit;                 // H.265 Main10
 @property (nonatomic) BOOL needKey;
 @property (nonatomic) VTDecompressionSessionRef session;   // H.264 or H.265 decoder
 @end
@@ -253,32 +256,83 @@ static DecStats gDec;
 static int gDecHW = 0;   // 0 unknown, 1 software decoder, 2 hardware decoder
 static pthread_mutex_t gDecLock = PTHREAD_MUTEX_INITIALIZER;
 
-// Called by VideoToolbox for every decoded picture: shows it at once.
-static void decodeOutput(void *refCon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags,
-                         CVImageBufferRef image, CMTime pts, CMTime duration) {
-    if (status != noErr || !image) return;
-    double now = CFAbsoluteTimeGetCurrent() * 1000.0;
-    double submitted = 0;
-    uintptr_t raw = (uintptr_t)sourceFrameRefCon;
-    memcpy(&submitted, &raw, sizeof(submitted));
-    pthread_mutex_lock(&gDecLock);
-    if (gDec.lastOut > 0 && now - gDec.lastOut > gDec.maxGap) gDec.maxGap = now - gDec.lastOut;
-    gDec.lastOut = now;
-    if (submitted > 0 && now - submitted > gDec.maxLatency) gDec.maxLatency = now - submitted;
-    gDec.frames++;
-    pthread_mutex_unlock(&gDecLock);
+// MARK: - 10-bit pictures
 
-    Link *link = (__bridge Link *)refCon;
+// macOS 10.13 does not show 10-bit pictures on this layer. Unless the server asks otherwise, they are reduced to 8 bits with ordered
+// dithering: a fixed, very fine pattern that hides the steps between the shades.
+
+// Samples hold 10 bits in the upper part of 16, so the lower byte is what 8 bits cannot express.
+// step = 1 for the luma plane, 2 for the plane with interleaved Cb and Cr (both get the same threshold).
+static void ditherPlane(const uint8_t *src, size_t srcRow, uint8_t *dst, size_t dstRow, size_t samples, size_t rows, int step) {
+    static const uint8_t bayer[8][8] = {
+        {  0, 32,  8, 40,  2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
+        { 12, 44,  4, 36, 14, 46,  6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
+        {  3, 35, 11, 43,  1, 33,  9, 41 }, { 51, 19, 59, 27, 49, 17, 57, 25 },
+        { 15, 47,  7, 39, 13, 45,  5, 37 }, { 63, 31, 55, 23, 61, 29, 53, 21 } };
+    for (size_t y = 0; y < rows; y++) {
+        const uint16_t *s = (const uint16_t *)(src + y * srcRow);
+        uint8_t *d = dst + y * dstRow;
+        uint16_t t[16];
+        for (int i = 0; i < 16; i++) t[i] = (uint16_t)(bayer[y & 7][(i / step) & 7] * 4 + 2);
+        __m128i t0 = _mm_loadu_si128((const __m128i *)t), t1 = _mm_loadu_si128((const __m128i *)(t + 8));
+        size_t x = 0;
+        for (; x + 16 <= samples; x += 16) {
+            __m128i a = _mm_srli_epi16(_mm_adds_epu16(_mm_loadu_si128((const __m128i *)(s + x)), t0), 8);
+            __m128i b = _mm_srli_epi16(_mm_adds_epu16(_mm_loadu_si128((const __m128i *)(s + x + 8)), t1), 8);
+            _mm_storeu_si128((__m128i *)(d + x), _mm_packus_epi16(a, b));
+        }
+        for (; x < samples; x++) {
+            uint32_t v = (uint32_t)s[x] + t[x & 15];
+            d[x] = (uint8_t)((v > 65535 ? 65535 : v) >> 8);
+        }
+    }
+}
+
+// Returns a new 8-bit picture, or NULL. Called by the decoder callback only.
+static CVPixelBufferRef copyDithered(CVPixelBufferRef src) {
+    static CVPixelBufferPoolRef pool = NULL;
+    static size_t poolW = 0, poolH = 0;
+    size_t w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src);
+    if (!pool || w != poolW || h != poolH) {
+        if (pool) CVPixelBufferPoolRelease(pool);
+        pool = NULL;
+        NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                                 (__bridge NSString *)kCVPixelBufferWidthKey: @(w),
+                                 (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
+                                 (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &pool) != kCVReturnSuccess) return NULL;
+        poolW = w;
+        poolH = h;
+    }
+    CVPixelBufferRef dst = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) != kCVReturnSuccess || !dst) return NULL;
+    CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(dst, 0);
+    for (size_t p = 0; p < 2; p++) {
+        ditherPlane(CVPixelBufferGetBaseAddressOfPlane(src, p), CVPixelBufferGetBytesPerRowOfPlane(src, p),
+                    CVPixelBufferGetBaseAddressOfPlane(dst, p), CVPixelBufferGetBytesPerRowOfPlane(dst, p),
+                    CVPixelBufferGetWidthOfPlane(src, p) * (p + 1), CVPixelBufferGetHeightOfPlane(src, p), (int)p + 1);
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVBufferPropagateAttachments(src, dst);   // colors of the picture
+    return dst;
+}
+
+// Shows one decoded picture and releases it.
+static void showPicture(Link *link, CVPixelBufferRef image, CMTime pts) {
     CMVideoFormatDescriptionRef fd = NULL;
-    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, image, &fd) != noErr || !fd) return;
-    CMSampleTimingInfo timing;
-    timing.duration = kCMTimeInvalid;
-    timing.presentationTimeStamp = pts;
-    timing.decodeTimeStamp = kCMTimeInvalid;
     CMSampleBufferRef sb = NULL;
-    OSStatus st = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, image, true, NULL, NULL, fd, &timing, &sb);
-    CFRelease(fd);
-    if (st != noErr || !sb) return;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, image, &fd) == noErr && fd) {
+        CMSampleTimingInfo timing;
+        timing.duration = kCMTimeInvalid;
+        timing.presentationTimeStamp = pts;
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, image, true, NULL, NULL, fd, &timing, &sb) != noErr) sb = NULL;
+        CFRelease(fd);
+    }
+    CVPixelBufferRelease(image);
+    if (!sb) return;
     // Literal key string (same value as the CoreMedia constant).
     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
     if (att && CFArrayGetCount(att) > 0) {
@@ -293,6 +347,29 @@ static void decodeOutput(void *refCon, void *sourceFrameRefCon, OSStatus status,
         [layer enqueueSampleBuffer:sb];
     }
     CFRelease(sb);
+}
+
+// Called by VideoToolbox for every decoded picture: shows it at once.
+static void decodeOutput(void *refCon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags,
+                         CVImageBufferRef image, CMTime pts, CMTime duration) {
+    if (status != noErr || !image) return;
+    Link *link = (__bridge Link *)refCon;
+    BOOL dither = !link.direct10 && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    CVPixelBufferRef picture = dither
+        ? copyDithered(image) : CVPixelBufferRetain(image);
+    if (!picture) return;
+    double now = CFAbsoluteTimeGetCurrent() * 1000.0;
+    double submitted = 0;
+    uintptr_t raw = (uintptr_t)sourceFrameRefCon;
+    memcpy(&submitted, &raw, sizeof(submitted));
+    pthread_mutex_lock(&gDecLock);
+    if (gDec.lastOut > 0 && now - gDec.lastOut > gDec.maxGap) gDec.maxGap = now - gDec.lastOut;
+    gDec.lastOut = now;
+    if (submitted > 0 && now - submitted > gDec.maxLatency) gDec.maxLatency = now - submitted;
+    gDec.frames++;
+    pthread_mutex_unlock(&gDecLock);
+
+    showPicture(link, picture, pts);
 }
 
 @implementation Link
@@ -468,7 +545,7 @@ static const double kSleepAfterSeconds = 30;
         writeBE32(hello + 1, 12);
         writeBE32(hello + 5, w);
         writeBE32(hello + 9, h);
-        writeBE32(hello + 13, CapHEVC | CapControl);
+        writeBE32(hello + 13, CapHEVC | CapControl | CapHEVC10);
         if (!writeAll(fd, hello, sizeof(hello))) { close(fd); [self finish]; return; }
 
         // Measurements sent to the server every 5 seconds (it writes them to its log).
@@ -511,6 +588,12 @@ static const double kSleepAfterSeconds = 30;
                     if (payload.length >= 4) {
                         uint32_t v = readBE32(payload.bytes);
                         [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"sleepAfter"];
+                    }
+                    // Options: bit 0 = show 10-bit pictures as they are.
+                    BOOL direct = payload.length >= 8 && (readBE32((const uint8_t *)payload.bytes + 4) & 1);
+                    if (direct != self.direct10) {
+                        self.direct10 = direct;
+                        if (self.tenBit) { self.needKey = YES; [self rebuildSession]; }
                     }
                 } else if (hdr[0] == MsgFrame) {
                     double t0 = CFAbsoluteTimeGetCurrent() * 1000.0;
@@ -837,7 +920,10 @@ static const double kSleepAfterSeconds = 30;
 - (void)rebuildSession {
     [self destroySession];
     if (!self.format) return;
-    NSDictionary *attrs = @{ @"IOSurfaceProperties": @{} };
+    NSMutableDictionary *attrs = [@{ @"IOSurfaceProperties": @{} } mutableCopy];
+    if (self.tenBit && !self.direct10) {
+        attrs[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    }
     VTDecompressionOutputCallbackRecord cb;
     cb.decompressionOutputCallback = decodeOutput;
     cb.decompressionOutputRefCon = (__bridge void *)self;
@@ -885,6 +971,8 @@ static const double kSleepAfterSeconds = 30;
         self.format = fd;
         self.lastParams = p;
         self.lastHEVC = hevc;
+        // Profile number in the SPS: after the 2-byte header and 1 byte of other fields.
+        self.tenBit = hevc && sizes[1] > 3 && (ptrs[1][3] & 0x1f) == 2;
         [self rebuildSession];
     } else {
         NSLog(@"format description failed: %d", (int)st);

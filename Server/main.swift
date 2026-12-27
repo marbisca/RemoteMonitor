@@ -87,13 +87,27 @@ func isOnCable(_ endpoint: NWEndpoint) -> Bool {
 
 // MARK: - Status shown in the menu bar
 
+// Video format of the stream; the raw value is stored in the settings.
+enum Codec: Int, CaseIterable {
+    case h264 = 0, hevc, hevc10
+
+    var name: String {
+        switch self {
+        case .h264: return "H.264"
+        case .hevc: return "H.265"
+        case .hevc10: return "H.265 10-bit"
+        }
+    }
+}
+
 struct Status {
     var enabled = true
     var streaming = false
     var width = 0
     var height = 0
-    var hevc = false          // H.265 is in use
+    var codec = Codec.h264    // in use
     var canHEVC = false       // the client can decode H.265
+    var canHEVC10 = false     // the client can show H.265 10-bit
     var canControl = false    // the client can be controlled with this mouse and keyboard
 }
 
@@ -203,6 +217,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var fps: Int
     var showCursor: Bool
     var sleepAfter: Int                       // seconds without a server after which the iMac turns its screen off
+    var dither: Bool                          // the client reduces 10-bit pictures to 8 bits with dithering
     var fullRange: Bool                       // capture with levels 0-255 instead of 16-235
     var refine: Bool                          // resend a still picture a few times so the encoder improves its quality
     var refineStep = 0
@@ -222,9 +237,13 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var clientH = 0
     var onStatus: ((Status) -> Void)?
 
-    var hevc: Bool                            // H.265 chosen in the menu
+    var codec: Codec                          // chosen in the menu
     var clientCaps: UInt32 = 0
-    var usesHEVC: Bool { hevc && clientCaps & kCapHEVC != 0 }
+    // The chosen codec, or the best one below it that the client can show.
+    var activeCodec: Codec {
+        if clientCaps & kCapHEVC == 0 { return .h264 }
+        return codec == .hevc10 && clientCaps & kCapHEVC10 == 0 ? .hevc : codec
+    }
 
     // Control of the iMac (all on q).
     enum ControlState { case off, opening, active }
@@ -266,9 +285,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         pacing = ud.bool(forKey: "pacing")
         refine = (ud.object(forKey: "refine") as? Bool) ?? true
         fullRange = (ud.object(forKey: "fullRange") as? Bool) ?? true
+        dither = (ud.object(forKey: "dither") as? Bool) ?? true
         allowWiFi = ud.bool(forKey: "allowWiFi")
         detailedLog = ud.bool(forKey: "detailedLog")
-        hevc = ud.bool(forKey: "hevc")
+        codec = Codec(rawValue: ud.integer(forKey: "codec")) ?? .h264
         let sa = ud.integer(forKey: "sleepAfter")
         sleepAfter = sa >= 5 ? sa : 30
         super.init()
@@ -277,8 +297,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: menu bar support (call on q)
 
     func notify() {
-        let st = Status(enabled: enabled, streaming: streaming, width: clientW, height: clientH, hevc: usesHEVC,
-                        canHEVC: clientCaps & kCapHEVC != 0, canControl: clientCaps & kCapControl != 0)
+        let st = Status(enabled: enabled, streaming: streaming, width: clientW, height: clientH, codec: activeCodec,
+                        canHEVC: clientCaps & kCapHEVC != 0, canHEVC10: clientCaps & kCapHEVC10 != 0,
+                        canControl: clientCaps & kCapControl != 0)
         DispatchQueue.main.async { [weak self] in self?.onStatus?(st) }
     }
 
@@ -417,6 +438,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let c = conn else { return }
         var d = Data()
         d.appendU32(UInt32(sleepAfter))
+        d.appendU32(dither ? 0 : 1)
         c.send(content: makeMessage(.config, d), completion: .contentProcessed { _ in })
     }
 
@@ -692,10 +714,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         control = .off
     }
 
-    // Switches between H.264 and H.265.
-    func setHEVC(_ on: Bool) {
-        hevc = on
-        log(on ? "codec H.265" : "codec H.264")
+    func setCodec(_ c: Codec) {
+        codec = c
+        log("codec \(c.name)")
         restartPipeline()
         notify()
     }
@@ -739,9 +760,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func startStream(_ disp: SCDisplay, _ w: Int, _ h: Int, _ gen: Int) {
         var ready = createEncoder(w, h)
-        if !ready && usesHEVC {
-            log("H.265 encoder not available, using H.264")
-            hevc = false
+        while !ready, activeCodec != .h264, let simpler = Codec(rawValue: codec.rawValue - 1) {
+            log("\(codec.name) encoder not available, using \(simpler.name)")
+            codec = simpler
             notify()
             ready = createEncoder(w, h)
         }
@@ -752,7 +773,11 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         sc.width = w
         sc.height = h
         sc.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        sc.pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if activeCodec == .hevc10 {
+            sc.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked   // the encoder converts it to 10-bit YCbCr
+        } else {
+            sc.pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
         sc.queueDepth = 3
         sc.showsCursor = showCursor
         sc.colorSpaceName = CGColorSpace.sRGB
@@ -821,29 +846,41 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func createEncoder(_ w: Int, _ h: Int) -> Bool {
-        var s: VTCompressionSession?
-        let codec = usesHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        let spec: [String: Any] = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true]
-        var st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-                                            codecType: codec,
-                                            encoderSpecification: spec as CFDictionary,
-                                            imageBufferAttributes: nil, compressedDataAllocator: nil,
-                                            outputCallback: nil, refcon: nil, compressionSessionOut: &s)
-        if st != noErr || s == nil {
-            // Retry without the low-latency rate control option.
-            st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-                                            codecType: codec,
-                                            encoderSpecification: nil,
-                                            imageBufferAttributes: nil, compressedDataAllocator: nil,
-                                            outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        let codec = activeCodec
+        let type = codec == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
+        let profile: CFString
+        switch codec {
+        case .h264: profile = kVTProfileLevel_H264_High_AutoLevel
+        case .hevc: profile = kVTProfileLevel_HEVC_Main_AutoLevel
+        case .hevc10: profile = kVTProfileLevel_HEVC_Main10_AutoLevel
         }
-        guard st == noErr, let sess = s else { return false }
+        // Low-latency rate control first, then without it when the encoder does not offer it for this codec.
+        let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
+        var created: VTCompressionSession?
+        for spec in [lowLatency, nil] as [CFDictionary?] {
+            var s: VTCompressionSession?
+            let st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
+                                                codecType: type,
+                                                encoderSpecification: spec,
+                                                imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                                outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+            guard st == noErr, let sess = s else { continue }
+            let pst = VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+            // Without its profile a 10-bit stream would silently be an 8-bit one.
+            if pst != noErr && codec == .hevc10 {
+                VTCompressionSessionInvalidate(sess)
+                continue
+            }
+            log("encoder: \(codec.name), low latency \(spec != nil ? "on" : "off")")
+            created = sess
+            break
+        }
+        guard let sess = created else { return false }
 
         func set(_ key: CFString, _ value: CFTypeRef) {
             VTSessionSetProperty(sess, key: key, value: value)
         }
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-        set(kVTCompressionPropertyKey_ProfileLevel, usesHEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
@@ -1014,6 +1051,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     let pacingItem = NSMenuItem()
     let refineItem = NSMenuItem()
     let rangeItem = NSMenuItem()
+    let ditherItem = NSMenuItem()
     let loginItem = NSMenuItem()
     let portItem = NSMenuItem()
     let sleepItem = NSMenuItem()
@@ -1042,6 +1080,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     var pacing: Bool
     var refine: Bool
     var fullRange: Bool
+    var dither: Bool
     var allowWiFi: Bool
     var detailedLog: Bool
 
@@ -1053,6 +1092,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         pacing = server.pacing
         refine = server.refine
         fullRange = server.fullRange
+        dither = server.dither
         allowWiFi = server.allowWiFi
         detailedLog = server.detailedLog
         super.init()
@@ -1076,6 +1116,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         rangeItem.title = "Full color range"
         rangeItem.action = #selector(toggleRange)
         rangeItem.target = self
+        ditherItem.title = "Dither 10-bit on iMac"
+        ditherItem.action = #selector(toggleDither)
+        ditherItem.target = self
         loginItem.title = "Start at login"
         loginItem.action = #selector(toggleLogin)
         loginItem.target = self
@@ -1104,16 +1147,16 @@ final class MenuController: NSObject, NSMenuDelegate {
             mi.target = self
             fpsMenu.addItem(mi)
         }
-        for (i, name) in ["H.264", "H.265"].enumerated() {
-            let mi = NSMenuItem(title: name, action: #selector(pickCodec(_:)), keyEquivalent: "")
-            mi.tag = i
+        for c in Codec.allCases {
+            let mi = NSMenuItem(title: c.name, action: #selector(pickCodec(_:)), keyEquivalent: "")
+            mi.tag = c.rawValue
             mi.target = self
             codecMenu.addItem(mi)
         }
         codecMenu.autoenablesItems = false
         let codecItem = NSMenuItem(title: "Codec", action: nil, keyEquivalent: "")
         codecItem.submenu = codecMenu
-        codecItem.toolTip = "H.264 is light for old computers. H.265 needs less bandwidth but more work on the iMac."
+        codecItem.toolTip = "H.264 is light for old computers. H.265 needs less bandwidth but more work on the iMac. 10-bit can reduce the bands in soft shades."
         controlItem.title = "Control iMac"
         controlItem.action = #selector(toggleControl)
         controlItem.target = self
@@ -1147,6 +1190,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         pacingItem.toolTip = "Sends frames at regular intervals for smoother motion."
         refineItem.toolTip = "Sends a sharper frame after the picture stops changing."
         rangeItem.toolTip = "Uses the full color range, for deeper blacks and whites."
+        ditherItem.toolTip = "Needed by iMacs that cannot show 10-bit pictures. Turn it off if the iMac has a recent macOS and a 10-bit screen."
         wifiItem.toolTip = "Also accepts the iMac over Wi-Fi. When off, only the cable is allowed."
         portItem.toolTip = "Changes the TCP port used by the server."
         loginItem.toolTip = "Starts the server when you log in."
@@ -1180,7 +1224,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(offItem)
         menu.addItem(.separator())
         menu.addItem(group("Picture", "photo",
-                           [bitrateItem, fpsItem, codecItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem]))
+                           [bitrateItem, fpsItem, codecItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem, ditherItem]))
         menu.addItem(group("Connection", "network", [pairItem, wifiItem, portItem]))
         menu.addItem(group("General", "gearshape", [loginItem, sleepItem, .separator(), setupItem]))
         menu.addItem(group("Troubleshooting", "wrench.and.screwdriver", [restartItem, detailItem, logItem]))
@@ -1267,7 +1311,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         if !status.enabled {
             statusLine.title = "Streaming disabled"
         } else if status.streaming {
-            statusLine.title = "iMac connected (\(status.width)x\(status.height), \(status.hevc ? "H.265" : "H.264"))"
+            statusLine.title = "iMac connected (\(status.width)x\(status.height), \(status.codec.name))"
         } else {
             statusLine.title = "Waiting for iMac..."
         }
@@ -1276,12 +1320,13 @@ final class MenuController: NSObject, NSMenuDelegate {
         pacingItem.state = pacing ? .on : .off
         refineItem.state = refine ? .on : .off
         rangeItem.state = fullRange ? .on : .off
+        ditherItem.state = dither ? .on : .off
         wifiItem.state = allowWiFi ? .on : .off
         detailItem.state = detailedLog ? .on : .off
         loginItem.state = startsAtLogin ? .on : .off
         for mi in codecMenu.items {
-            mi.state = (mi.tag == 1) == status.hevc ? .on : .off
-            mi.isEnabled = mi.tag == 0 || status.canHEVC
+            mi.state = mi.tag == status.codec.rawValue ? .on : .off
+            mi.isEnabled = mi.tag == 0 || (mi.tag == Codec.hevc10.rawValue ? status.canHEVC10 : status.canHEVC)
         }
         for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
         for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
@@ -1333,26 +1378,46 @@ final class MenuController: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    // H.265 is kept only if the user confirms within 30 seconds: with a black screen it goes back by itself.
+    // H.265 is kept only if the user confirms within 30 seconds: with a black screen the previous codec comes back by itself.
     @objc func pickCodec(_ sender: NSMenuItem) {
-        let on = sender.tag == 1
-        guard on != status.hevc else { return }
-        server.q.async { self.server.setHEVC(on) }
-        if on && !confirmHEVC() {
-            server.q.async { self.server.setHEVC(false) }
-            UserDefaults.standard.set(false, forKey: "hevc")
+        let previous = status.codec
+        guard let chosen = Codec(rawValue: sender.tag), chosen != previous else { return }
+        server.q.async { self.server.setCodec(chosen) }
+        if chosen == .h264 || confirm(chosen.name, orBackTo: previous.name) {
+            UserDefaults.standard.set(chosen.rawValue, forKey: "codec")
         } else {
-            UserDefaults.standard.set(on, forKey: "hevc")
+            server.q.async { self.server.setCodec(previous) }
         }
     }
 
-    private func confirmHEVC() -> Bool {
+    // Without dithering the iMac may be unable to show 10-bit pictures, so the change needs the same confirmation.
+    @objc func toggleDither() {
+        let on = !dither
+        applyDither(on)
+        if !on && status.codec == .hevc10 && !confirm("10-bit without dithering", orBackTo: "dithering") {
+            applyDither(true)
+        }
+        UserDefaults.standard.set(dither, forKey: "dither")
+    }
+
+    private func applyDither(_ on: Bool) {
+        dither = on
+        server.q.async {
+            self.server.dither = on
+            self.server.sendConfig()
+            self.server.restartPipeline()
+        }
+        refresh()
+    }
+
+    // Returns false when the user refuses or does not answer within 30 seconds.
+    private func confirm(_ chosen: String, orBackTo previous: String) -> Bool {
         let seconds = 30
         let alert = NSAlert()
-        alert.messageText = "Keep H.265?"
-        alert.informativeText = "Going back to H.264 in \(seconds) seconds."
-        alert.addButton(withTitle: "Go back to H.264")   // also the answer to the Return key
-        alert.addButton(withTitle: "Keep H.265")
+        alert.messageText = "Keep \(chosen)?"
+        alert.informativeText = "Going back to \(previous) in \(seconds) seconds."
+        alert.addButton(withTitle: "Go back to \(previous)")   // also the answer to the Return key
+        alert.addButton(withTitle: "Keep \(chosen)")
         let end = Date().addingTimeInterval(Double(seconds))
         let timer = Timer(timeInterval: 0.5, repeats: true) { t in
             let left = Int(end.timeIntervalSinceNow.rounded(.up))
@@ -1360,7 +1425,7 @@ final class MenuController: NSObject, NSMenuDelegate {
                 t.invalidate()
                 NSApp.abortModal()
             } else {
-                alert.informativeText = "Going back to H.264 in \(left) seconds."
+                alert.informativeText = "Going back to \(previous) in \(left) seconds."
             }
         }
         RunLoop.main.add(timer, forMode: .common)
