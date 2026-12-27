@@ -1,8 +1,8 @@
 // RemoteMonitorClient (Objective-C, so it runs on macOS 10.13 without the Swift runtime)
 //
-// Runs on the iMac. Finds the server on the Mac mini (Bonjour), receives the H.264 stream
-// and shows it full screen, without menu bar or Dock. It only displays the picture:
-// keyboard and mouse stay attached to the Mac mini.
+// Runs on the iMac. Finds the server on the Mac mini (Bonjour), receives the H.264 or H.265 stream
+// and shows it full screen, without menu bar or Dock. Keyboard and mouse stay attached to the
+// Mac mini; after pairing they can also be used on the desktop of the iMac.
 //
 // Usage: RemoteMonitorClient [--host IPV4] [--port N]
 // Quit with Command+Q.
@@ -23,9 +23,14 @@
 #include <sys/resource.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <CommonCrypto/CommonCrypto.h>
+#include <CommonCrypto/CommonKeyDerivation.h>
 
 // Wire protocol (same as the server): 1 byte type, 4 bytes big-endian length, payload.
-enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgConfig = 7 };
+enum { MsgHello = 1, MsgParams = 2, MsgFrame = 3, MsgRequestKey = 4, MsgStats = 5, MsgConfig = 7,
+       MsgParamsHEVC = 8, MsgPairRequest = 9, MsgPairSalt = 10, MsgControlOpen = 11, MsgControlAccept = 12,
+       MsgControlInput = 13, MsgControlRefused = 14, MsgPairEnd = 15 };
+enum { CapHEVC = 1, CapControl = 2 };
 static NSString *const kBrowseType = @"_imacmonitor._tcp.";
 static const uint16_t kDefaultPort = 54321;
 
@@ -60,6 +65,59 @@ static void writeBE32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)v;
+}
+
+static BOOL sendMessage(int fd, uint8_t type, const void *payload, uint32_t len) {
+    NSMutableData *d = [NSMutableData dataWithLength:5 + len];
+    uint8_t *p = d.mutableBytes;
+    p[0] = type;
+    writeBE32(p + 1, len);
+    if (len) memcpy(p + 5, payload, len);
+    return writeAll(fd, p, d.length);
+}
+
+// MARK: - Control of this iMac: encryption
+
+static NSData *hmacParts(NSData *key, NSArray<NSData *> *parts) {
+    NSMutableData *m = [NSMutableData data];
+    for (NSData *p in parts) [m appendData:p];
+    uint8_t out[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, key.bytes, key.length, m.bytes, m.length, out);
+    return [NSData dataWithBytes:out length:sizeof(out)];
+}
+
+static NSData *label(const char *s) { return [NSData dataWithBytes:s length:strlen(s)]; }
+
+static NSData *randomBytes(size_t n) {
+    NSMutableData *d = [NSMutableData dataWithLength:n];
+    arc4random_buf(d.mutableBytes, n);
+    return d;
+}
+
+// Comparison whose duration does not depend on the content.
+static BOOL sameBytes(const uint8_t *a, const uint8_t *b, size_t n) {
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
+// The pairing key is a file readable only by this user.
+static NSString *pairingPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/RemoteMonitor/pairing.key"];
+}
+
+static NSData *loadPairingKey(void) {
+    NSData *d = [NSData dataWithContentsOfFile:pairingPath()];
+    return d.length == 32 ? d : nil;
+}
+
+static void savePairingKey(NSData *key) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = pairingPath();
+    [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                   attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
+    [fm removeItemAtPath:path error:nil];
+    if (![fm createFileAtPath:path contents:key attributes:@{ NSFilePosixPermissions: @0600 }]) NSLog(@"pairing key not saved");
 }
 
 // MARK: - Network path
@@ -168,12 +226,25 @@ static void systemCPUTicks(uint64_t *busy, uint64_t *total) {
 @property (atomic) BOOL connected;                   // a stream is currently being received
 @property (nonatomic) BOOL noSleep;                   // never put the iMac to sleep when the server is away
 @property (nonatomic) CFAbsoluteTime idleSince;       // last moment the link was up (main thread only)
+@property (nonatomic, copy) void (^onControl)(BOOL);       // YES: show the desktop of the iMac (main thread)
+@property (nonatomic, strong) NSWindow *codeWindow;        // pairing code (main thread only)
 // State used by the receiving thread only.
+@property (nonatomic, strong) NSData *pendingKey;          // key of the code on the screen, not yet confirmed
+@property (nonatomic) CFAbsoluteTime pendingSince;
+@property (nonatomic) BOOL usingPending;
+@property (nonatomic, strong) NSData *encKey;
+@property (nonatomic, strong) NSData *macKey;
+@property (nonatomic) uint64_t inputSeq;
+@property (nonatomic) BOOL controlling;
+@property (nonatomic) CGPoint pointer;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *heldKeys;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *heldButtons;
+@property (nonatomic) CGEventSourceRef inputSource;
 @property (nonatomic) CMVideoFormatDescriptionRef format;
-@property (nonatomic, strong) NSData *lastSPS;
-@property (nonatomic, strong) NSData *lastPPS;
+@property (nonatomic, strong) NSData *lastParams;   // parameter sets in use
+@property (nonatomic) BOOL lastHEVC;
 @property (nonatomic) BOOL needKey;
-@property (nonatomic) VTDecompressionSessionRef session;   // H.264 decoder
+@property (nonatomic) VTDecompressionSessionRef session;   // H.264 or H.265 decoder
 @end
 
 // Decoder output measurements, written by the decoder callback and read by the stats code.
@@ -385,16 +456,19 @@ static const double kSleepAfterSeconds = 30;
         // Reset the decoding state for the new connection.
         [self destroySession];
         if (self.format) { CFRelease(self.format); self.format = NULL; }
-        self.lastSPS = nil;
-        self.lastPPS = nil;
+        self.lastParams = nil;
         self.needKey = YES;
+        self.pendingKey = nil;
+        self.encKey = nil;
+        self.macKey = nil;
         [self.view.videoLayer flushAndRemoveImage];
 
-        uint8_t hello[13];
+        uint8_t hello[17];
         hello[0] = MsgHello;
-        writeBE32(hello + 1, 8);
+        writeBE32(hello + 1, 12);
         writeBE32(hello + 5, w);
         writeBE32(hello + 9, h);
+        writeBE32(hello + 13, CapHEVC | CapControl);
         if (!writeAll(fd, hello, sizeof(hello))) { close(fd); [self finish]; return; }
 
         // Measurements sent to the server every 5 seconds (it writes them to its log).
@@ -419,7 +493,19 @@ static const double kSleepAfterSeconds = 30;
                 if (!self.connected) [self streamStarted];
 
                 if (hdr[0] == MsgParams) {
-                    [self handleParams:payload];
+                    [self handleParams:payload hevc:NO];
+                } else if (hdr[0] == MsgParamsHEVC) {
+                    [self handleParams:payload hevc:YES];
+                } else if (hdr[0] == MsgPairRequest) {
+                    [self showPairingCode:fd];
+                } else if (hdr[0] == MsgPairEnd) {
+                    self.pendingKey = nil;
+                    [self hidePairingCode];
+                } else if (hdr[0] == MsgControlOpen) {
+                    [self openControl:payload socket:fd];
+                } else if (hdr[0] == MsgControlInput) {
+                    // A message that was not made with the pairing key closes the connection.
+                    if (![self handleInput:payload]) { NSLog(@"invalid control message"); alive = NO; break; }
                 } else if (hdr[0] == MsgConfig) {
                     // Seconds without a server after which the screen turns off (set from the Mac mini menu).
                     if (payload.length >= 4) {
@@ -478,6 +564,9 @@ static const double kSleepAfterSeconds = 30;
             }
         }
         close(fd);
+        [self stopControl];
+        self.pendingKey = nil;
+        [self hidePairingCode];
         [self destroySession];
         NSLog(@"disconnected");
         [self finish];
@@ -511,6 +600,226 @@ static const double kSleepAfterSeconds = 30;
         }
         self.busy = NO;
     });
+}
+
+// MARK: pairing (receiving thread)
+
+// Shows a random code; the user types it on the server, which proves that it is really this user.
+- (void)showPairingCode:(int)fd {
+    static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 32 characters, no I O 0 1
+    NSData *rnd = randomBytes(12);
+    char code[13] = { 0 };
+    for (int i = 0; i < 12; i++) code[i] = alphabet[((const uint8_t *)rnd.bytes)[i] & 31];
+    NSData *salt = randomBytes(16);
+    NSMutableData *key = [NSMutableData dataWithLength:32];
+    if (CCKeyDerivationPBKDF(kCCPBKDF2, code, 12, salt.bytes, salt.length, kCCPRFHmacAlgSHA256, 100000,
+                             key.mutableBytes, key.length) != kCCSuccess) return;
+    self.pendingKey = key;
+    self.pendingSince = CFAbsoluteTimeGetCurrent();
+    NSString *text = [NSString stringWithFormat:@"%.4s-%.4s-%.4s", code, code + 4, code + 8];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.codeWindow orderOut:nil];
+        NSRect scr = [NSScreen mainScreen].frame;
+        NSRect r = NSMakeRect(NSMidX(scr) - 260, NSMaxY(scr) - 170, 520, 110);
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered defer:NO];
+        win.releasedWhenClosed = NO;
+        win.level = CGShieldingWindowLevel() + 1;
+        win.backgroundColor = [NSColor colorWithCalibratedWhite:0.1 alpha:1];
+        win.ignoresMouseEvents = YES;
+        NSTextField *title = [NSTextField labelWithString:@"Pairing code: type it on the other Mac"];
+        title.textColor = [NSColor lightGrayColor];
+        title.alignment = NSTextAlignmentCenter;
+        title.frame = NSMakeRect(0, 76, 520, 20);
+        NSTextField *big = [NSTextField labelWithString:text];
+        big.font = [NSFont userFixedPitchFontOfSize:40];
+        big.textColor = [NSColor whiteColor];
+        big.alignment = NSTextAlignmentCenter;
+        big.frame = NSMakeRect(0, 16, 520, 54);
+        [win.contentView addSubview:title];
+        [win.contentView addSubview:big];
+        [win orderFrontRegardless];
+        self.codeWindow = win;
+        // The code expires after 5 minutes.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [win orderOut:nil];
+        });
+    });
+    sendMessage(fd, MsgPairSalt, salt.bytes, (uint32_t)salt.length);
+}
+
+- (void)hidePairingCode {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.codeWindow orderOut:nil];
+        self.codeWindow = nil;
+    });
+}
+
+// MARK: control with the mouse and keyboard of the server (receiving thread)
+
+- (void)openControl:(NSData *)serverNonce socket:(int)fd {
+    [self stopControl];
+    self.encKey = nil;
+    self.macKey = nil;
+    if (self.pendingKey && CFAbsoluteTimeGetCurrent() - self.pendingSince > 300) self.pendingKey = nil;
+    NSData *key = self.pendingKey ?: loadPairingKey();
+    if (serverNonce.length != 16 || !key) {
+        sendMessage(fd, MsgControlRefused, NULL, 0);
+        return;
+    }
+    self.usingPending = self.pendingKey != nil;
+    NSData *nonce = randomBytes(16);
+    NSMutableData *answer = [nonce mutableCopy];
+    [answer appendData:hmacParts(key, @[label("client"), serverNonce, nonce])];
+    self.encKey = hmacParts(key, @[label("enc"), serverNonce, nonce]);
+    self.macKey = hmacParts(key, @[label("mac"), serverNonce, nonce]);
+    self.inputSeq = 0;
+    sendMessage(fd, MsgControlAccept, answer.bytes, (uint32_t)answer.length);
+}
+
+// Checks, decrypts and applies one event. Returns NO when the message is not authentic.
+- (BOOL)handleInput:(NSData *)p {
+    if (p.length != 48 + 32 || !self.encKey || !self.macKey) return NO;
+    const uint8_t *b = p.bytes;
+    uint64_t seq = self.inputSeq;
+    uint8_t number[8];
+    writeBE32(number, (uint32_t)(seq >> 32));
+    writeBE32(number + 4, (uint32_t)seq);
+    NSData *mac = hmacParts(self.macKey, @[[NSData dataWithBytes:number length:8], [NSData dataWithBytes:b length:48]]);
+    if (!sameBytes(mac.bytes, b + 48, 32)) return NO;
+    self.inputSeq = seq + 1;
+
+    uint8_t iv[16] = { 0 }, ev[48];
+    memcpy(iv, number, 8);
+    CCCryptorRef cr = NULL;
+    if (CCCryptorCreateWithMode(kCCDecrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, self.encKey.bytes, self.encKey.length,
+                                NULL, 0, 0, kCCModeOptionCTR_BE, &cr) != kCCSuccess) return NO;
+    size_t moved = 0;
+    CCCryptorStatus st = CCCryptorUpdate(cr, b, 48, ev, sizeof(ev), &moved);
+    CCCryptorRelease(cr);
+    if (st != kCCSuccess || moved != 48) return NO;
+
+    // The server proved that it knows the code: keep the key.
+    if (self.usingPending) {
+        savePairingKey(self.pendingKey);
+        self.pendingKey = nil;
+        self.usingPending = NO;
+        [self hidePairingCode];
+    }
+    if (ev[0] == 8) [self startControl];
+    else if (ev[0] == 9) [self stopControl];
+    else if (self.controlling) [self postEvent:ev];
+    return YES;
+}
+
+- (void)startControl {
+    if (self.controlling) return;
+    self.controlling = YES;
+    self.heldKeys = [NSMutableSet set];
+    self.heldButtons = [NSMutableSet set];
+    if (!self.inputSource) self.inputSource = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef now = CGEventCreate(NULL);
+    self.pointer = CGEventGetLocation(now);
+    CFRelease(now);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.onControl) self.onControl(YES);
+        // macOS shows its own request when the permission is missing.
+        NSDictionary *opt = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+        if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opt)) NSLog(@"Accessibility permission missing");
+    });
+}
+
+- (void)stopControl {
+    if (!self.controlling) return;
+    // Nothing must stay pressed.
+    for (NSNumber *k in self.heldKeys.allObjects) [self postKey:k.unsignedShortValue down:NO flags:0 repeat:NO];
+    for (NSNumber *n in self.heldButtons.allObjects) [self postButton:n.unsignedCharValue down:NO click:1 flags:0];
+    self.controlling = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (self.onControl) self.onControl(NO); });
+}
+
+- (void)postKey:(uint16_t)key down:(BOOL)down flags:(CGEventFlags)flags repeat:(BOOL)repeat {
+    CGEventRef e = CGEventCreateKeyboardEvent(self.inputSource, key, down);
+    if (!e) return;
+    BOOL modifier = (key >= 54 && key <= 63);
+    if (modifier) CGEventSetType(e, kCGEventFlagsChanged);
+    CGEventSetFlags(e, flags);
+    if (repeat) CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+    if (down && key != 57) [self.heldKeys addObject:@(key)];
+    else [self.heldKeys removeObject:@(key)];
+}
+
+- (void)postButton:(uint8_t)button down:(BOOL)down click:(uint8_t)click flags:(CGEventFlags)flags {
+    CGEventType type = button == 0 ? (down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp)
+                     : button == 1 ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp)
+                     : (down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp);
+    CGEventRef e = CGEventCreateMouseEvent(self.inputSource, type, self.pointer, (CGMouseButton)button);
+    if (!e) return;
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, click);
+    CGEventSetFlags(e, flags);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+    if (down) [self.heldButtons addObject:@(button)];
+    else [self.heldButtons removeObject:@(button)];
+}
+
+- (void)movePointerX:(double)dx y:(double)dy flags:(CGEventFlags)flags {
+    CGPoint old = self.pointer, p = CGPointMake(old.x + dx, old.y + dy);
+    CGDirectDisplayID d = 0;
+    uint32_t n = 0;
+    if (CGGetDisplaysWithPoint(p, 1, &d, &n) != kCGErrorSuccess || n == 0) {
+        // Outside every screen: stop at the edge of the current one.
+        if (CGGetDisplaysWithPoint(old, 1, &d, &n) != kCGErrorSuccess || n == 0) d = CGMainDisplayID();
+        CGRect r = CGDisplayBounds(d);
+        p.x = MIN(MAX(p.x, CGRectGetMinX(r)), CGRectGetMaxX(r) - 1);
+        p.y = MIN(MAX(p.y, CGRectGetMinY(r)), CGRectGetMaxY(r) - 1);
+    }
+    self.pointer = p;
+    CGEventType type = kCGEventMouseMoved;
+    CGMouseButton button = kCGMouseButtonLeft;
+    if ([self.heldButtons containsObject:@0]) type = kCGEventLeftMouseDragged;
+    else if ([self.heldButtons containsObject:@1]) { type = kCGEventRightMouseDragged; button = kCGMouseButtonRight; }
+    else if (self.heldButtons.count) { type = kCGEventOtherMouseDragged; button = (CGMouseButton)self.heldButtons.anyObject.intValue; }
+    CGEventRef e = CGEventCreateMouseEvent(self.inputSource, type, p, button);
+    if (!e) return;
+    CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, (int64_t)dx);
+    CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, (int64_t)dy);
+    CGEventSetFlags(e, flags);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+// Layout: kind, button, clicks, bit, key(2), phase, momentum, flags(4), a, b, c, d (4 each, x100), padding.
+- (void)postEvent:(const uint8_t *)ev {
+    CGEventFlags flags = readBE32(ev + 8);
+    double a = (int32_t)readBE32(ev + 12) / 100.0, b = (int32_t)readBE32(ev + 16) / 100.0;
+    double c = (int32_t)readBE32(ev + 20) / 100.0, d = (int32_t)readBE32(ev + 24) / 100.0;
+    uint16_t key = (uint16_t)((ev[4] << 8) | ev[5]);
+    switch (ev[0]) {
+        case 1: [self movePointerX:a y:b flags:flags]; break;
+        case 2: [self postButton:ev[1] down:YES click:ev[2] flags:flags]; break;
+        case 3: [self postButton:ev[1] down:NO click:ev[2] flags:flags]; break;
+        case 4: {
+            BOOL trackpad = ev[3] != 0;
+            CGEventRef e = CGEventCreateScrollWheelEvent(self.inputSource, trackpad ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine,
+                                                         2, (int32_t)(trackpad ? a : c), (int32_t)(trackpad ? b : d));
+            if (!e) break;
+            if (trackpad) {
+                CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, ev[6]);
+                CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, ev[7]);
+            }
+            CGEventSetFlags(e, flags);
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+            break;
+        }
+        case 5: [self postKey:key down:YES flags:flags repeat:ev[3] != 0]; break;
+        case 6: [self postKey:key down:NO flags:flags repeat:NO]; break;
+        case 7: [self postKey:key down:ev[3] != 0 flags:flags repeat:NO]; break;
+        default: break;
+    }
 }
 
 // MARK: decoding
@@ -549,28 +858,33 @@ static const double kSleepAfterSeconds = 30;
     self.session = s;
 }
 
-- (void)handleParams:(NSData *)p {
-    if (p.length < 8) return;
-    const uint8_t *b = p.bytes;
-    uint32_t spsLen = readBE32(b);
-    if (p.length < 8 + (size_t)spsLen) return;
-    NSData *sps = [NSData dataWithBytes:b + 4 length:spsLen];
-    uint32_t ppsLen = readBE32(b + 4 + spsLen);
-    if (p.length < 8 + (size_t)spsLen + ppsLen) return;
-    NSData *pps = [NSData dataWithBytes:b + 8 + spsLen length:ppsLen];
-
+// H.264: SPS and PPS. H.265: VPS, SPS and PPS. Each one is preceded by its length.
+- (void)handleParams:(NSData *)p hevc:(BOOL)hevc {
     // The same parameter sets arrive with every keyframe; only rebuild when they change.
-    if (self.format && [sps isEqualToData:self.lastSPS] && [pps isEqualToData:self.lastPPS]) return;
+    if (self.format && self.lastHEVC == hevc && [p isEqualToData:self.lastParams]) return;
 
-    const uint8_t *ptrs[2] = { sps.bytes, pps.bytes };
-    size_t sizes[2] = { sps.length, pps.length };
+    size_t count = hevc ? 3 : 2, pos = 0;
+    const uint8_t *b = p.bytes;
+    const uint8_t *ptrs[3];
+    size_t sizes[3];
+    for (size_t i = 0; i < count; i++) {
+        if (p.length - pos < 4) return;
+        size_t len = readBE32(b + pos);
+        pos += 4;
+        if (len == 0 || p.length - pos < len) return;
+        ptrs[i] = b + pos;
+        sizes[i] = len;
+        pos += len;
+    }
     CMVideoFormatDescriptionRef fd = NULL;
-    OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, ptrs, sizes, 4, &fd);
+    OSStatus st = hevc
+        ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, count, ptrs, sizes, 4, NULL, &fd)
+        : CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, count, ptrs, sizes, 4, &fd);
     if (st == noErr && fd) {
         if (self.format) CFRelease(self.format);
         self.format = fd;
-        self.lastSPS = sps;
-        self.lastPPS = pps;
+        self.lastParams = p;
+        self.lastHEVC = hevc;
         [self rebuildSession];
     } else {
         NSLog(@"format description failed: %d", (int)st);
@@ -639,6 +953,8 @@ static const double kSleepAfterSeconds = 30;
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) Link *link;
 @property (nonatomic, copy) NSString *host;
+@property (nonatomic) BOOL showsDesktop;     // the iMac is being controlled and shows its own desktop
+@property (nonatomic) int hideCount;
 @property (nonatomic) uint16_t port;
 @property (nonatomic) BOOL noSleep;
 @end
@@ -678,6 +994,7 @@ static const double kSleepAfterSeconds = 30;
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidResignActiveNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *n) {
+        if (weakSelf.showsDesktop) return;
         [NSApp activateIgnoringOtherApps:YES];
         [weakSelf.window makeKeyAndOrderFront:nil];
         [weakSelf.window invalidateCursorRectsForView:weakSelf.window.contentView];
@@ -697,12 +1014,44 @@ static const double kSleepAfterSeconds = 30;
     self.link.fixedHost = self.host;
     self.link.fixedPort = self.port;
     self.link.noSleep = self.noSleep;
+    self.link.onControl = ^(BOOL on) { [weakSelf showDesktop:on]; };
     [self.link start];
 }
 
+// Hide and show calls are counted by the system and must be balanced, so the count is kept small.
 - (void)hidePointer {
+    if (self.showsDesktop) return;
+    if (self.hideCount >= 60) [self unhidePointer:50];
     [NSCursor hide];
     CGDisplayHideCursor(kCGDirectMainDisplay);
+    self.hideCount++;
+}
+
+- (void)unhidePointer:(int)times {
+    for (int i = 0; i < times; i++) {
+        [NSCursor unhide];
+        CGDisplayShowCursor(kCGDirectMainDisplay);
+    }
+    self.hideCount -= times;
+}
+
+// YES: the desktop of the iMac takes the place of the stream. NO: back to the stream.
+- (void)showDesktop:(BOOL)on {
+    if (on == self.showsDesktop) return;
+    self.showsDesktop = on;
+    if (on) {
+        [self unhidePointer:self.hideCount];
+        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+        [self.window orderOut:nil];
+        [NSApp hide:nil];
+    } else {
+        [NSApp unhide:nil];
+        [NSApp setPresentationOptions:(NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar)];
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window invalidateCursorRectsForView:self.window.contentView];
+        [self hidePointer];
+    }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {

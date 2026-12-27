@@ -91,13 +91,16 @@ Server menu-bar items (settings are stored per user; resting the pointer on an i
 |---|---|
 | Status line | Waiting for iMac / iMac connected (WxH) / Streaming disabled |
 | Streaming enabled | Starts and stops the stream. When it is off, the iMac screen goes black and then turns off. **⌃⌥⌘M** turns it back on. In standby the stream is suspended and resumes on wake |
+| Control iMac (**⌃⌥⌘I**) | Shows the iMac's own desktop and sends it the mouse and keyboard of the Mac. **⌃⌥⌘I** goes back. See [Control the iMac](#control-the-imac) |
 | Turn off monitor | Turns the iMac screen off after a few seconds while the Mac keeps working. A key press or mouse movement on the Mac, or **⌃⌥⌘M**, turns it back on |
 | Picture ▸ Video quality (bitrate) | 10, 20, 35, 50 or 80 Mbit/s |
 | Picture ▸ Frame rate | 30 or 60 fps |
+| Picture ▸ Codec | H.264 (default) or H.265. H.265 must be confirmed within 30 seconds, otherwise the server goes back to H.264. Old iMacs decode H.265 in software, with a high CPU load |
 | Picture ▸ Show mouse cursor | Draws the pointer in the stream |
 | Picture ▸ Even frame pacing | Sends frames at regular intervals (smoother motion) |
 | Picture ▸ Sharpen still picture | Resends a sharper frame after the picture stops changing |
 | Picture ▸ Full color range | Full-range YCbCr capture |
+| Connection ▸ Pair with iMac... | Pairs the two computers with a code shown on the iMac |
 | Connection ▸ Allow Wi-Fi connections | Off by default: only clients on the wired network are accepted |
 | Connection ▸ Port… | TCP port (default 54321) |
 | General ▸ Start at login | Installs or removes the LaunchAgent `local.remotemonitor.server` |
@@ -109,6 +112,16 @@ Server menu-bar items (settings are stored per user; resting the pointer on an i
 | Quit Remote Monitor Server | Quits the app (the LaunchAgent does not restart it) |
 
 Banding on translucent areas comes from 8-bit 4:2:0 H.264. Turning on System Settings → Accessibility → Display → **Reduce transparency** on the Mac removes it.
+
+## Control the iMac
+
+The mouse and keyboard of the Mac can be used on the iMac's own macOS, without attaching others to it.
+
+1. Choose **Connection → Pair with iMac...** and type the code that appears at the top of the iMac screen. This is done once.
+2. Press **⌃⌥⌘I**. The first time, allow `RemoteMonitorServer` in System Settings → Privacy & Security → Accessibility. If the iMac asks for the same permission for `RemoteMonitorClient`, allow it there too.
+3. The iMac shows its desktop. Press **⌃⌥⌘I** again to go back to the Mac.
+
+Volume and brightness keys and multi-finger gestures stay on the Mac. The iMac login screen cannot be controlled, because the client starts after login. When a password field is active on the Mac, macOS hides the keyboard from other apps and the control ends.
 
 ## Building from source
 
@@ -134,6 +147,7 @@ tccutil reset ScreenCapture local.remotemonitor.server
 Source layout:
 
 - `Server/main.swift`, `Server/CGVirtualDisplayPrivate.h`: server and the private display API declarations.
+- `Server/RemoteInput.swift`: control of the iMac: encryption, pairing key, mouse and keyboard capture.
 - `Client/main.m`: client (Objective-C, AVSampleBufferDisplayLayer).
 - `Shared/Protocol.swift`: wire format.
 
@@ -143,16 +157,26 @@ TCP, one message = 1 byte type + 4 bytes big-endian length + payload.
 
 | Type | Value | Direction | Payload |
 |---|---|---|---|
-| hello | 1 | client → server | width, height (2 × u32) |
+| hello | 1 | client → server | width, height, capabilities (3 × u32; bit 0 H.265, bit 1 control) |
 | params | 2 | server → client | H.264 SPS/PPS |
 | frame | 3 | server → client | flag byte + AVCC access unit |
 | requestKey | 4 | client → server | none |
 | stats | 5 | client → server | 12 × u32 |
 | config | 7 | server → client | u32 seconds before the iMac screen turns off |
+| paramsHEVC | 8 | server → client | H.265 VPS/SPS/PPS |
+| pairRequest | 9 | server → client | none |
+| pairSalt | 10 | client → server | 16-byte salt |
+| controlOpen | 11 | server → client | 16-byte nonce |
+| controlAccept | 12 | client → server | 16-byte nonce, 32-byte proof |
+| controlInput | 13 | server → client | 48-byte encrypted event, 32-byte HMAC |
+| controlRefused | 14 | client → server | none |
+| pairEnd | 15 | server → client | none |
 
 ## Security
 
-The stream is not encrypted and there is no password. By default the server accepts only clients on the subnet of a wired interface; when the Ethernet port is connected to a router or switch, this includes every device on that network. With **Allow Wi-Fi connections** on, it accepts any client that can reach its TCP port. Connect the two computers directly with the cable, or use networks you trust.
+The picture is not encrypted and there is no password for it. By default the server accepts only clients on the subnet of a wired interface; when the Ethernet port is connected to a router or switch, this includes every device on that network. With **Allow Wi-Fi connections** on, it accepts any client that can reach its TCP port. Connect the two computers directly with the cable, or use networks you trust.
+
+Mouse and keyboard events sent to the iMac are encrypted and authenticated (AES-256-CTR and HMAC-SHA256, new keys each time the control starts), and the iMac accepts them only from the paired Mac. The pairing key comes from a random 12-character code (PBKDF2-HMAC-SHA256) that is never sent over the network. Each computer stores the key in `~/Library/Application Support/RemoteMonitor/pairing.key`, readable only by the user; delete the file on the iMac to revoke the pairing.
 
 ## Troubleshooting
 

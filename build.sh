@@ -58,7 +58,7 @@ for ARCH in arm64 x86_64; do
   # $COMPAT is unquoted on purpose: it holds two arguments, or none.
   swiftc -swift-version 5 -O -target "$ARCH-apple-macos$SERVER_MIN" $COMPAT \
     -import-objc-header Server/CGVirtualDisplayPrivate.h \
-    Server/main.swift Shared/Protocol.swift \
+    Server/main.swift Server/RemoteInput.swift Shared/Protocol.swift \
     -o "$OUT/server-$ARCH"
 done
 lipo -create "$OUT/server-arm64" "$OUT/server-x86_64" -output "$SERVER_BIN"
@@ -68,7 +68,7 @@ codesign --force --sign "$SIGN_ID" "$OUT/RemoteMonitorServer.app"
 echo "== Client (x86_64, macOS 10.13, for the iMac) =="
 make_bundle "RemoteMonitorClient" "local.remotemonitor.client" "10.13"
 clang -O2 -fobjc-arc -fno-autolink -fno-modules -Wl,-dead_strip_dylibs -target x86_64-apple-macos10.13 \
-  -framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework IOKit -framework VideoToolbox -framework CoreVideo -framework SystemConfiguration \
+  -framework Cocoa -framework ApplicationServices -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework IOKit -framework VideoToolbox -framework CoreVideo -framework SystemConfiguration \
   Client/main.m \
   -o "$OUT/RemoteMonitorClient.app/Contents/MacOS/RemoteMonitorClient"
 # The new SDK binds some framework symbols to Swift overlay libraries (@rpath/libswiftX.dylib)

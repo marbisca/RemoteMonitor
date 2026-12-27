@@ -92,6 +92,15 @@ struct Status {
     var streaming = false
     var width = 0
     var height = 0
+    var hevc = false          // H.265 is in use
+    var canHEVC = false       // the client can decode H.265
+    var canControl = false    // the client can be controlled with this mouse and keyboard
+}
+
+// What the menu has to tell the user about the control of the iMac.
+enum ControlNotice {
+    case notConnected, clientTooOld, notPaired, enterCode(Data), wrongCode, paired
+    case noPermission, secureInput, noAnswer, saveFailed
 }
 
 // MARK: - Configuration (command-line arguments)
@@ -213,6 +222,24 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     var clientH = 0
     var onStatus: ((Status) -> Void)?
 
+    var hevc: Bool                            // H.265 chosen in the menu
+    var clientCaps: UInt32 = 0
+    var usesHEVC: Bool { hevc && clientCaps & kCapHEVC != 0 }
+
+    // Control of the iMac (all on q).
+    enum ControlState { case off, opening, active }
+    var control = ControlState.off
+    var onControl: ((ControlNotice) -> Void)?
+    var inputTap: InputTap?
+    var pairKey = PairingStore.load()
+    var trialKey: Data?                       // key from the code just typed, not yet confirmed
+    var pairingAsked = false
+    var controlNonce = Data()
+    var encKey = Data()
+    var macKey = Data()
+    var controlSeq: UInt64 = 0
+    var secureTimer: DispatchSourceTimer?
+
     // Frame statistics, collected while streaming and logged every 5 seconds with "Detailed log" (all on q).
     var statCaptured = 0
     var statSent = 0
@@ -241,6 +268,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         fullRange = (ud.object(forKey: "fullRange") as? Bool) ?? true
         allowWiFi = ud.bool(forKey: "allowWiFi")
         detailedLog = ud.bool(forKey: "detailedLog")
+        hevc = ud.bool(forKey: "hevc")
         let sa = ud.integer(forKey: "sleepAfter")
         sleepAfter = sa >= 5 ? sa : 30
         super.init()
@@ -249,7 +277,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: menu bar support (call on q)
 
     func notify() {
-        let st = Status(enabled: enabled, streaming: streaming, width: clientW, height: clientH)
+        let st = Status(enabled: enabled, streaming: streaming, width: clientW, height: clientH, hevc: usesHEVC,
+                        canHEVC: clientCaps & kCapHEVC != 0, canControl: clientCaps & kCapControl != 0)
         DispatchQueue.main.async { [weak self] in self?.onStatus?(st) }
     }
 
@@ -454,6 +483,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func dropClient() {
+        stopInputCapture()
+        trialKey = nil
+        pairingAsked = false
+        clientCaps = 0
         if let c = conn {
             conn = nil
             c.cancel()
@@ -495,6 +528,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             let h = Int(payload.u32(at: 4)) & ~1
             guard w >= 640, h >= 480, w <= 7680, h <= 4320 else { dropClient(); return }
             log("hello \(w)x\(h)")
+            clientCaps = payload.count >= 12 ? payload.u32(at: 8) : 0
             sendConfig()
             clientW = w
             clientH = h
@@ -514,9 +548,156 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 log(String(format: "client decoder: %@, pictures out %.1f/s, longest gap between pictures %.0f ms, slowest decode %.1f ms",
                            kinds[hw], v(8) / 5.0, v(9), v(10) / 10.0))
             }
+        case .pairSalt:
+            guard pairingAsked, payload.count == 16 else { return }
+            pairingAsked = false
+            tell(.enterCode(Data(payload)))
+        case .controlAccept:
+            controlAccepted(payload)
+        case .controlRefused:
+            guard control != .off else { return }
+            stopInputCapture()
+            tell(trialKey == nil ? .notPaired : .wrongCode)
+            trialKey = nil
         default:
             break
         }
+    }
+
+    // MARK: control of the iMac (all on q)
+
+    func tell(_ n: ControlNotice) {
+        DispatchQueue.main.async { [weak self] in self?.onControl?(n) }
+    }
+
+    func sendToClient(_ type: MsgType, _ payload: Data = Data()) {
+        conn?.send(content: makeMessage(type, payload), completion: .contentProcessed { _ in })
+    }
+
+    func toggleControl() {
+        if control != .off { endControl(); return }
+        guard conn != nil, streaming else { tell(.notConnected); return }
+        guard clientCaps & kCapControl != 0 else { tell(.clientTooOld); return }
+        guard pairKey != nil else { tell(.notPaired); return }
+        guard AXIsProcessTrusted() else { tell(.noPermission); return }
+        guard !IsSecureEventInputEnabled() else { tell(.secureInput); return }
+        openControl()
+    }
+
+    func requestPairing() {
+        guard conn != nil, streaming else { tell(.notConnected); return }
+        guard clientCaps & kCapControl != 0 else { tell(.clientTooOld); return }
+        guard control == .off else { return }
+        pairingAsked = true
+        sendToClient(.pairRequest)
+    }
+
+    func submitCode(_ code: String, salt: Data) {
+        guard control == .off, conn != nil else { tell(.notConnected); return }
+        guard let key = ControlCrypto.deriveKey(code: code, salt: salt) else { tell(.wrongCode); return }
+        trialKey = key
+        openControl()
+    }
+
+    private func openControl() {
+        control = .opening
+        controlNonce = ControlCrypto.randomBytes(16)
+        sendToClient(.controlOpen, controlNonce)
+        let nonce = controlNonce
+        q.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self = self, self.control == .opening, self.controlNonce == nonce else { return }
+            self.control = .off
+            self.trialKey = nil
+            self.tell(.noAnswer)
+        }
+    }
+
+    // The client proves that it has the key before any input is sent to it.
+    private func controlAccepted(_ payload: Data) {
+        guard control == .opening, payload.count == 48, let key = trialKey ?? pairKey else { return }
+        let nonces = [controlNonce, Data(payload.prefix(16))]
+        let expected = ControlCrypto.hmac(key, [ControlCrypto.label("client")] + nonces)
+        let trying = trialKey != nil
+        trialKey = nil
+        control = .off
+        guard ControlCrypto.equal(expected, Data(payload.suffix(32))) else {
+            log("control refused: the keys do not match")
+            sendToClient(.pairEnd)
+            tell(trying ? .wrongCode : .notPaired)
+            return
+        }
+        encKey = ControlCrypto.hmac(key, [ControlCrypto.label("enc")] + nonces)
+        macKey = ControlCrypto.hmac(key, [ControlCrypto.label("mac")] + nonces)
+        controlSeq = 0
+        if trying {
+            guard PairingStore.save(key) else { sendToClient(.pairEnd); tell(.saveFailed); return }
+            pairKey = key
+            sendInput(InputEvent(.paired))
+            log("paired with the iMac")
+            tell(.paired)
+            return
+        }
+
+        let tap = InputTap(onEvent: { [weak self] ev in
+            self?.q.async { if self?.control == .active { self?.sendInput(ev) } }
+        }, onExit: { [weak self] in
+            self?.q.async { self?.endControl() }
+        })
+        guard tap.start() else { tell(.noPermission); return }
+        inputTap = tap
+        control = .active
+        sendInput(InputEvent(.start))
+        log("mouse and keyboard control the iMac")
+
+        // A password field on this Mac hides the keyboard from the capture: give the input back.
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 0.3, repeating: 0.3)
+        t.setEventHandler { [weak self] in
+            guard let self = self, self.control == .active, IsSecureEventInputEnabled() else { return }
+            self.endControl()
+            self.tell(.secureInput)
+        }
+        t.resume()
+        secureTimer = t
+    }
+
+    private func sendInput(_ ev: InputEvent) {
+        guard let sealed = ControlCrypto.encrypt(ev.encoded(), key: encKey, seq: controlSeq) else { return }
+        var number = Data()
+        number.appendU32(UInt32(truncatingIfNeeded: controlSeq >> 32))
+        number.appendU32(UInt32(truncatingIfNeeded: controlSeq))
+        controlSeq += 1
+        sendToClient(.controlInput, sealed + ControlCrypto.hmac(macKey, [number, sealed]))
+    }
+
+    func endControl() {
+        guard control != .off else { return }
+        let wasActive = control == .active
+        if wasActive { sendInput(InputEvent(.stop)) }
+        stopInputCapture()
+        // Show the current picture at once.
+        if wasActive, let pb = lastBuffer {
+            forceKey = true
+            encode(pb)
+        }
+    }
+
+    // Gives mouse and keyboard back to this Mac.
+    private func stopInputCapture() {
+        secureTimer?.cancel()
+        secureTimer = nil
+        inputTap?.stop()
+        inputTap = nil
+        if control == .active { log("mouse and keyboard back to this Mac") }
+        control = .off
+    }
+
+    // Switches between H.264 and H.265.
+    func setHEVC(_ on: Bool) {
+        hevc = on
+        log(on ? "codec H.265" : "codec H.264")
+        restartPipeline()
+        notify()
     }
 
     // MARK: capture + encode pipeline
@@ -557,7 +738,14 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func startStream(_ disp: SCDisplay, _ w: Int, _ h: Int, _ gen: Int) {
-        guard createEncoder(w, h) else { log("encoder creation failed"); dropClient(); return }
+        var ready = createEncoder(w, h)
+        if !ready && usesHEVC {
+            log("H.265 encoder not available, using H.264")
+            hevc = false
+            notify()
+            ready = createEncoder(w, h)
+        }
+        guard ready else { log("encoder creation failed"); dropClient(); return }
 
         let filter = SCContentFilter(display: disp, excludingWindows: [])
         let sc = SCStreamConfiguration()
@@ -634,16 +822,17 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func createEncoder(_ w: Int, _ h: Int) -> Bool {
         var s: VTCompressionSession?
+        let codec = usesHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let spec: [String: Any] = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true]
         var st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-                                            codecType: kCMVideoCodecType_H264,
+                                            codecType: codec,
                                             encoderSpecification: spec as CFDictionary,
                                             imageBufferAttributes: nil, compressedDataAllocator: nil,
                                             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         if st != noErr || s == nil {
             // Retry without the low-latency rate control option.
             st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-                                            codecType: kCMVideoCodecType_H264,
+                                            codecType: codec,
                                             encoderSpecification: nil,
                                             imageBufferAttributes: nil, compressedDataAllocator: nil,
                                             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
@@ -654,7 +843,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             VTSessionSetProperty(sess, key: key, value: value)
         }
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-        set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+        set(kVTCompressionPropertyKey_ProfileLevel, usesHEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
@@ -700,7 +889,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: encoding
 
     func encode(_ pb: CVPixelBuffer) {
-        guard let sess = session, conn != nil else { return }
+        // While the iMac is being controlled it shows its own desktop.
+        guard let sess = session, conn != nil, control != .active else { return }
         // The link or the client is behind: skip this frame before encoding so references stay valid.
         if inflight >= 3 && !forceKey { statSkipped += 1; return }
 
@@ -743,8 +933,23 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             isKey = false
         }
 
-        // Keyframes are preceded by the SPS/PPS parameter sets.
-        if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
+        // Keyframes are preceded by the parameter sets.
+        if isKey, let fd = CMSampleBufferGetFormatDescription(sb),
+           CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_HEVC {
+            var pd = Data()
+            var complete = true
+            for i in 0..<3 {   // VPS, SPS, PPS
+                var ptr: UnsafePointer<UInt8>?
+                var len = 0
+                let r = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr,
+                                                                          parameterSetSizeOut: &len, parameterSetCountOut: nil,
+                                                                          nalUnitHeaderLengthOut: nil)
+                guard r == noErr, let p = ptr else { complete = false; break }
+                pd.appendU32(UInt32(len))
+                pd.append(UnsafeBufferPointer(start: p, count: len))
+            }
+            if complete { c.send(content: makeMessage(.paramsHEVC, pd), completion: .contentProcessed { _ in }) }
+        } else if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
             var spsPtr: UnsafePointer<UInt8>?
             var spsLen = 0
             var ppsPtr: UnsafePointer<UInt8>?
@@ -815,6 +1020,10 @@ final class MenuController: NSObject, NSMenuDelegate {
     let offItem = NSMenuItem()
     let wifiItem = NSMenuItem()
     let detailItem = NSMenuItem()
+    let controlItem = NSMenuItem()
+    let pairItem = NSMenuItem()
+    let codecMenu = NSMenu()
+    var controlKeyRef: EventHotKeyRef?
     var hotKeyRef: EventHotKeyRef?
     weak var setup: SetupWindow?
     var wakeTimer: Timer?
@@ -895,6 +1104,26 @@ final class MenuController: NSObject, NSMenuDelegate {
             mi.target = self
             fpsMenu.addItem(mi)
         }
+        for (i, name) in ["H.264", "H.265"].enumerated() {
+            let mi = NSMenuItem(title: name, action: #selector(pickCodec(_:)), keyEquivalent: "")
+            mi.tag = i
+            mi.target = self
+            codecMenu.addItem(mi)
+        }
+        codecMenu.autoenablesItems = false
+        let codecItem = NSMenuItem(title: "Codec", action: nil, keyEquivalent: "")
+        codecItem.submenu = codecMenu
+        codecItem.toolTip = "H.264 is light for old computers. H.265 needs less bandwidth but more work on the iMac."
+        controlItem.title = "Control iMac"
+        controlItem.action = #selector(toggleControl)
+        controlItem.target = self
+        controlItem.keyEquivalent = "i"
+        controlItem.keyEquivalentModifierMask = [.control, .option, .command]
+        controlItem.toolTip = "Shows the iMac's own desktop and uses this mouse and keyboard on it. The same keys bring you back."
+        pairItem.title = "Pair with iMac..."
+        pairItem.action = #selector(startPairing)
+        pairItem.target = self
+        pairItem.toolTip = "Lets this Mac control the iMac, with a code shown on the iMac screen."
         let bitrateItem = NSMenuItem(title: "Video quality (bitrate)", action: nil, keyEquivalent: "")
         bitrateItem.submenu = bitrateMenu
         let fpsItem = NSMenuItem(title: "Frame rate", action: nil, keyEquivalent: "")
@@ -941,16 +1170,18 @@ final class MenuController: NSObject, NSMenuDelegate {
         }
         symbol(enableItem, "play.circle")
         symbol(offItem, "moon")
+        symbol(controlItem, "keyboard")
         symbol(quitItem, "power")
 
         menu.addItem(statusLine)
         menu.addItem(.separator())
         menu.addItem(enableItem)
+        menu.addItem(controlItem)
         menu.addItem(offItem)
         menu.addItem(.separator())
         menu.addItem(group("Picture", "photo",
-                           [bitrateItem, fpsItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem]))
-        menu.addItem(group("Connection", "network", [wifiItem, portItem]))
+                           [bitrateItem, fpsItem, codecItem, .separator(), cursorItem, pacingItem, refineItem, rangeItem]))
+        menu.addItem(group("Connection", "network", [pairItem, wifiItem, portItem]))
         menu.addItem(group("General", "gearshape", [loginItem, sleepItem, .separator(), setupItem]))
         menu.addItem(group("Troubleshooting", "wrench.and.screwdriver", [restartItem, detailItem, logItem]))
         menu.addItem(.separator())
@@ -997,14 +1228,23 @@ final class MenuController: NSObject, NSMenuDelegate {
     // A Carbon hot key needs no Accessibility permission.
     private func registerResumeHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
-            Unmanaged<MenuController>.fromOpaque(userData!).takeUnretainedValue().resumeStreaming()
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+            var pressed = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &pressed)
+            let me = Unmanaged<MenuController>.fromOpaque(userData!).takeUnretainedValue()
+            if pressed.id == 2 { me.toggleControl() } else { me.resumeStreaming() }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         let id = EventHotKeyID(signature: OSType(0x524D4F4E), id: 1)
         let status = RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(controlKey | optionKey | cmdKey), id,
                                          GetApplicationEventTarget(), 0, &hotKeyRef)
         if status != noErr { log("resume hot key not available (\(status))") }
+        // Control-Option-Command-I starts the control of the iMac (InputTap uses the same keys to end it).
+        let st = RegisterEventHotKey(UInt32(kVK_ANSI_I), UInt32(controlKey | optionKey | cmdKey),
+                                     EventHotKeyID(signature: OSType(0x524D4F4E), id: 2),
+                                     GetApplicationEventTarget(), 0, &controlKeyRef)
+        if st != noErr { log("control hot key not available (\(st))") }
     }
 
     func resumeStreaming() {
@@ -1027,7 +1267,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         if !status.enabled {
             statusLine.title = "Streaming disabled"
         } else if status.streaming {
-            statusLine.title = "iMac connected (\(status.width)x\(status.height))"
+            statusLine.title = "iMac connected (\(status.width)x\(status.height), \(status.hevc ? "H.265" : "H.264"))"
         } else {
             statusLine.title = "Waiting for iMac..."
         }
@@ -1039,6 +1279,10 @@ final class MenuController: NSObject, NSMenuDelegate {
         wifiItem.state = allowWiFi ? .on : .off
         detailItem.state = detailedLog ? .on : .off
         loginItem.state = startsAtLogin ? .on : .off
+        for mi in codecMenu.items {
+            mi.state = (mi.tag == 1) == status.hevc ? .on : .off
+            mi.isEnabled = mi.tag == 0 || status.canHEVC
+        }
         for mi in bitrateMenu.items { mi.state = mi.tag == bitrateMbit ? .on : .off }
         for mi in fpsMenu.items { mi.state = mi.tag == fps ? .on : .off }
         // The icon is dimmed while the iMac is not receiving the picture.
@@ -1087,6 +1331,113 @@ final class MenuController: NSObject, NSMenuDelegate {
         let v = fps
         server.q.async { self.server.fps = v; self.server.restartPipeline() }
         refresh()
+    }
+
+    // H.265 is kept only if the user confirms within 30 seconds: with a black screen it goes back by itself.
+    @objc func pickCodec(_ sender: NSMenuItem) {
+        let on = sender.tag == 1
+        guard on != status.hevc else { return }
+        server.q.async { self.server.setHEVC(on) }
+        if on && !confirmHEVC() {
+            server.q.async { self.server.setHEVC(false) }
+            UserDefaults.standard.set(false, forKey: "hevc")
+        } else {
+            UserDefaults.standard.set(on, forKey: "hevc")
+        }
+    }
+
+    private func confirmHEVC() -> Bool {
+        let seconds = 30
+        let alert = NSAlert()
+        alert.messageText = "Keep H.265?"
+        alert.informativeText = "Going back to H.264 in \(seconds) seconds."
+        alert.addButton(withTitle: "Go back to H.264")   // also the answer to the Return key
+        alert.addButton(withTitle: "Keep H.265")
+        let end = Date().addingTimeInterval(Double(seconds))
+        let timer = Timer(timeInterval: 0.5, repeats: true) { t in
+            let left = Int(end.timeIntervalSinceNow.rounded(.up))
+            if left <= 0 {
+                t.invalidate()
+                NSApp.abortModal()
+            } else {
+                alert.informativeText = "Going back to H.264 in \(left) seconds."
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        timer.invalidate()
+        alert.window.orderOut(nil)
+        return answer == .alertSecondButtonReturn
+    }
+
+    // MARK: control of the iMac
+
+    @objc func toggleControl() {
+        server.q.async { self.server.toggleControl() }
+    }
+
+    @objc func startPairing() {
+        server.q.async { self.server.requestPairing() }
+    }
+
+    private func ask(_ title: String, _ info: String, _ buttons: [String]) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        for b in buttons { alert.addButton(withTitle: b) }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func controlNotice(_ n: ControlNotice) {
+        switch n {
+        case .notConnected:
+            _ = ask("The iMac is not connected", "Wait until the iMac shows this screen, then try again.", ["OK"])
+        case .clientTooOld:
+            _ = ask("Update the iMac app", "The Remote Monitor Client on the iMac does not support this. Install the current version.", ["OK"])
+        case .notPaired:
+            if ask("Pair with the iMac", "The iMac accepts this mouse and keyboard only after pairing. A code will appear at the top of its screen.",
+                   ["Pair", "Cancel"]) { startPairing() }
+        case .enterCode(let salt):
+            enterCode(salt)
+        case .wrongCode:
+            _ = ask("The code does not match", "Choose Connection > Pair with iMac... to get a new code.", ["OK"])
+        case .paired:
+            _ = ask("Paired", "Press Control-Option-Command-I to use the iMac, and again to come back.", ["OK"])
+        case .noPermission:
+            if ask("Accessibility permission needed", "To send mouse and keyboard to the iMac, allow RemoteMonitorServer in Privacy & Security > Accessibility.",
+                   ["Open Settings", "Cancel"]) {
+                // Adds the app to the list in the settings.
+                _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        case .secureInput:
+            _ = ask("A password field is active on this Mac", "While it is active the keyboard cannot be sent to the iMac. Leave the field and try again.", ["OK"])
+        case .noAnswer:
+            _ = ask("The iMac did not answer", "Try again.", ["OK"])
+        case .saveFailed:
+            _ = ask("Pairing could not be saved", "Check the permissions of ~/Library/Application Support.", ["OK"])
+        }
+    }
+
+    private func enterCode(_ salt: Data) {
+        let alert = NSAlert()
+        alert.messageText = "Type the code shown on the iMac"
+        alert.informativeText = "It is at the top of the screen. Dashes and lowercase letters do not matter."
+        alert.addButton(withTitle: "Pair")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        let ok = alert.runModal() == .alertFirstButtonReturn
+        let code = field.stringValue.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        server.q.async {
+            if ok { self.server.submitCode(code, salt: salt) } else { self.server.sendToClient(.pairEnd) }
+        }
     }
 
     @objc func toggleCursor() {
@@ -1415,6 +1766,7 @@ let menuController = MenuController(server: server)
 let setupWindow = SetupWindow(menu: menuController)
 menuController.setup = setupWindow
 server.onStatus = { st in menuController.update(st) }
+server.onControl = { n in menuController.controlNotice(n) }
 server.start()
 if setupWindow.isNeeded { DispatchQueue.main.async { setupWindow.show() } }
 app.run()
